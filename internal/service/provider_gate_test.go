@@ -24,6 +24,7 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/publish"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
+	"github.com/geofffranks/polytoken-quota/internal/routing"
 	"github.com/geofffranks/polytoken-quota/internal/staging"
 	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
@@ -64,7 +65,7 @@ type gateFixture struct {
 	clock                            fixedClock
 	projects                         []string
 	enrolled                         []string
-	globalConfig string
+	globalConfig                     string
 }
 
 // globalConfigWith renders the fixture global config with per-provider enabled
@@ -360,7 +361,110 @@ func TestPlanProviderGateDecisionTable(t *testing.T) {
 	}
 }
 
+func TestPlanProviderGateDailyEnergyDoesNotMutateDesiredAcrossObservations(t *testing.T) {
+	now := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
+	mapping := policy.Mapping{Quota: &policy.QuotaConfig{Adapter: "neuralwatt", FreshnessTTL: time.Hour}}
+	desired := policy.Desired{Mode: policy.ModeProviderOnly, Providers: map[policy.MappingID]policy.Mapping{"gp": mapping}}
+	assertPlan := func(snap *quota.QuotaSnapshot, wantDisabled bool) {
+		t.Helper()
+		observed := state.State{Providers: map[string]state.ProviderState{"gp": {Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: snap}}, ProviderOwnership: map[string]state.ProviderOwnership{}}
+		plan, err := planProviderGate(desired, observed, []byte("providers:\n  gp:\n    enabled: true\n"), now, map[string]routing.SignalGateVerdict{}, 1)
+		if err != nil {
+			t.Fatalf("planProviderGate: %v", err)
+		}
+		if (len(plan.Disables) == 1) != wantDisabled {
+			t.Fatalf("disables=%v want disabled=%v", plan.Disables, wantDisabled)
+		}
+		if desired.Providers["gp"].Quota.Gate.Disabled {
+			t.Fatal("temporary daily-energy exemption mutated desired policy")
+		}
+	}
+	daily := &quota.DailyFreeEnergy{Included: 1, Used: 0.1, Remaining: 0.9, ResetAt: now.Add(time.Hour), ModelLabels: []string{"Model"}}
+	eligible := &quota.QuotaSnapshot{MappingID: "gp", CheckedAt: now, Status: quota.SourceFresh, DailyFreeEnergy: daily}
+	assertPlan(eligible, false)
+	assertPlan(eligible, false)
+	reset := *daily
+	reset.ResetAt = now
+	afterReset := *eligible
+	afterReset.DailyFreeEnergy = &reset
+	assertPlan(&afterReset, true)
+	replacement := *eligible
+	replacement.DailyFreeEnergy = nil
+	assertPlan(&replacement, true)
+}
+
 // --- AC.2: reserve/disabled gate off, normal restores the owned baseline ----
+
+func TestNeuralwattDailyFreeEnergyControlsPersistedGateDecisions(t *testing.T) {
+	now := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	mkSnapshot := func(daily *quota.DailyFreeEnergy) *quota.QuotaSnapshot {
+		used, limit := 10.0, 10.0
+		reset := now.Add(24 * time.Hour)
+		return &quota.QuotaSnapshot{MappingID: "gp", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnavailable, Condition: quota.ConditionInOverage, Windows: []quota.QuotaWindow{{Name: "subscription_kwh", Used: &used, Limit: &limit, ResetAt: &reset}}, DailyFreeEnergy: daily}
+	}
+	positive := func() *quota.DailyFreeEnergy {
+		return &quota.DailyFreeEnergy{Included: 1, Used: 0.1, Remaining: 0.9, ResetAt: future, ModelLabels: []string{"Model"}}
+	}
+	keyDepleted := mkSnapshot(positive())
+	keyUsed, keyLimit := 10.0, 10.0
+	keyDepleted.Windows = append(keyDepleted.Windows, quota.QuotaWindow{Name: "key_allowance", Used: &keyUsed, Limit: &keyLimit})
+	stale := mkSnapshot(positive())
+	stale.CheckedAt = now.Add(-time.Hour)
+	malformedAttempt := &quota.QuotaSnapshot{MappingID: "neuralwatt", CheckedAt: now, Status: quota.SourceFailed}
+	blocked := mkSnapshot(positive())
+	blocked.Condition = quota.ConditionKeyBlocked
+	zeroDaily := positive()
+	zeroDaily.Remaining = 0
+	resetDaily := positive()
+	resetDaily.ResetAt = now
+
+	cases := []struct {
+		name          string
+		configEnabled string
+		provider      state.ProviderState
+		ownership     map[string]state.ProviderOwnership
+		wantEnabled   bool
+		wantOwned     bool
+	}{
+		{name: "positive daily energy overrides subscription exhaustion", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: mkSnapshot(positive())}, wantEnabled: true},
+		{name: "signal-held claim restores baseline while allowance is active", configEnabled: "false", provider: state.ProviderState{Quota: state.QuotaLow, Availability: state.Available, QuotaSnapshot: mkSnapshot(positive())}, ownership: map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisSignal}}, wantEnabled: true},
+		{name: "exact reset resumes main exhaustion decision", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: mkSnapshot(resetDaily)}, wantOwned: true},
+		{name: "depletion resumes main exhaustion decision", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: mkSnapshot(zeroDaily)}, wantOwned: true},
+		{name: "removed allowance resumes main exhaustion decision", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: mkSnapshot(nil)}, wantOwned: true},
+		{name: "invalid snapshot resumes main exhaustion decision", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: func() *quota.QuotaSnapshot { s := mkSnapshot(positive()); s.Status = quota.SourcePartial; return s }()}, wantOwned: true},
+		{name: "blocked key remains non-overridable", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: blocked}, wantOwned: true},
+		{name: "depleted key remains non-overridable", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: keyDepleted}, wantOwned: true},
+		{name: "stale snapshot remains non-overridable", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: stale}, wantOwned: true},
+		{name: "malformed newer poll does not reuse positive snapshot", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, QuotaSnapshot: mkSnapshot(positive()), QuotaAttempt: malformedAttempt}, wantOwned: true},
+		{name: "manual disable remains non-overridable", configEnabled: "true", provider: state.ProviderState{Quota: state.QuotaExhausted, Availability: state.Available, ManualDisabled: true, QuotaSnapshot: mkSnapshot(positive())}, wantOwned: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGateFixture(t, []string{"gp"}, nil)
+			f.clock = fixedClock{t: now}
+			f.store.Now = f.clock.Now
+			f.desired.Providers["gp"] = policy.Mapping{Quota: &policy.QuotaConfig{Adapter: "neuralwatt", FreshnessTTL: 30 * time.Minute}}
+			f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": tc.configEnabled}))
+			f.seedState(7, map[string]state.ProviderState{"gp": tc.provider}, tc.ownership)
+			if _, err := f.store.Load(); err != nil {
+				t.Fatalf("persisted state did not reload: %v", err)
+			}
+			out := f.coordinator().Reconcile(context.Background(), false, false, false)
+			if !out.Accepted || out.Error != nil || out.PendingCount() != 0 {
+				t.Fatalf("reconcile=%+v err=%v", out, out.Error)
+			}
+			gotEnabled := !strings.Contains(f.readGlobalConfig(), "    enabled: false\n")
+			if gotEnabled != tc.wantEnabled {
+				t.Fatalf("enabled=%v want %v; config:\n%s", gotEnabled, tc.wantEnabled, f.readGlobalConfig())
+			}
+			_, owned := f.loadState().ProviderOwnership["gp"]
+			if owned != tc.wantOwned {
+				t.Fatalf("ownership remains=%v want %v; state=%+v", owned, tc.wantOwned, f.loadState().ProviderOwnership)
+			}
+		})
+	}
+}
 
 func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 	cases := []struct {

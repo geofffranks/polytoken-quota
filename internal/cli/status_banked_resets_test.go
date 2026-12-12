@@ -41,4 +41,30 @@ func TestStatusJSONIncludesAdditiveResetCreditReport(t *testing.T) {
 	}
 }
 
+func TestStatusJSONIncludesNeuralwattDailyFreeEnergy(t *testing.T) {
+	reset := time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)
+	raw := runStatusJSON(t, 0, service.MergedStatusReport{Providers: []service.MergedStatusProvider{{
+		Provider: "neuralwatt", DailyFreeEnergy: &service.DailyFreeEnergyReport{
+			Included: 0.15, Used: 0.0421, Remaining: 0.1079, ResetAt: reset,
+			ModelLabels: []string{"DeepSeek-V4.1-Flash"},
+		},
+	}}})
+	var decoded struct {
+		Providers []struct {
+			Daily *service.DailyFreeEnergyReport `json:"daily_free_energy"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Providers) != 1 || decoded.Providers[0].Daily == nil || decoded.Providers[0].Daily.Remaining != 0.1079 ||
+		!decoded.Providers[0].Daily.ResetAt.Equal(reset) || decoded.Providers[0].Daily.ModelLabels[0] != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("daily status JSON=%s", raw)
+	}
+	legacy := runStatusJSON(t, 0, service.MergedStatusReport{Providers: []service.MergedStatusProvider{{Provider: "old"}}})
+	if strings.Contains(string(legacy), "daily_free_energy") {
+		t.Fatalf("legacy provider gained optional daily section: %s", legacy)
+	}
+}
+
 func intPointer(v int) *int { return &v }

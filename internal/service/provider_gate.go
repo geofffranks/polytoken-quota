@@ -42,6 +42,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/geofffranks/polytoken-quota/internal/policy"
+	"github.com/geofffranks/polytoken-quota/internal/quota"
 	"github.com/geofffranks/polytoken-quota/internal/reconcile"
 	"github.com/geofffranks/polytoken-quota/internal/routing"
 	"github.com/geofffranks/polytoken-quota/internal/staging"
@@ -480,8 +481,21 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 	exempt := make(map[string]bool, len(ids))
 	signalHeld := make(map[string]bool, len(ids))
 	for _, id := range ids {
+		mapping := desired.Providers[policy.MappingID(id)]
 		modes[id] = reconcile.MappingMode(desired, observed, policy.MappingID(id))
-		exempt[id] = reconcile.QuotaGateExempt(desired.Providers[policy.MappingID(id)])
+		exempt[id] = reconcile.QuotaGateExempt(mapping)
+		if dailyFreeEnergyEligible(id, mapping, observed.Providers[id], now) {
+			// Reuse the existing quota-exempt mode derivation: it lifts only
+			// quota-derived disabled/reserve causes and preserves manual disables
+			// and corrupted state. The eligibility is provider-only and ephemeral.
+			exempt[id] = true
+			quotaConfig := *mapping.Quota
+			quotaConfig.Gate = policy.QuotaGateConfig{Disabled: true}
+			mapping.Quota = &quotaConfig
+			modeDesired := policy.Desired{Providers: map[policy.MappingID]policy.Mapping{policy.MappingID(id): mapping}}
+			modes[id] = reconcile.MappingMode(modeDesired, observed, policy.MappingID(id))
+			verdicts[id] = routing.SignalGateVerdict{}
+		}
 		if record, ok := observed.OwnershipOf(id); ok && record.SignalHeld() {
 			signalHeld[id] = true
 		}
@@ -721,6 +735,44 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 		appendSummary()
 	}
 	return plan, nil
+}
+
+// dailyFreeEnergyEligible reports whether Neuralwatt's current daily allowance
+// can bypass quota-derived provider gating. It deliberately ignores ordinary
+// subscription overage: a positive promo may still cover labelled models. A
+// blocked or depleted key, a failed newer poll, or stale/invalid promo data
+// always falls back to the main quota decision.
+func dailyFreeEnergyEligible(mappingID string, mapping policy.Mapping, observed state.ProviderState, now time.Time) bool {
+	if mapping.Quota == nil || mapping.Quota.Adapter != "neuralwatt" {
+		return false
+	}
+	snapshot := observed.QuotaSnapshot
+	if snapshot == nil || snapshot.MappingID != mappingID || snapshot.Status != quota.SourceFresh ||
+		snapshot.DailyFreeEnergy == nil || !snapshot.DailyFreeEnergy.ResetAt.After(now) ||
+		snapshot.DailyFreeEnergy.Remaining <= 0 || len(snapshot.DailyFreeEnergy.ModelLabels) == 0 {
+		return false
+	}
+	ttl := mapping.Quota.FreshnessTTL
+	if ttl <= 0 {
+		ttl = policy.DefaultQuotaFreshness
+	}
+	if snapshot.CheckedAt.IsZero() || now.Sub(snapshot.CheckedAt) > ttl {
+		return false
+	}
+	if snapshot.Condition == quota.ConditionKeyBlocked {
+		return false
+	}
+	for _, window := range snapshot.Windows {
+		if window.Name == "key_allowance" {
+			// A selected key allowance owns the decision, including its reserve.
+			return false
+		}
+	}
+	if attempt := observed.QuotaAttempt; attempt != nil && attempt.Status == quota.SourceFailed &&
+		!attempt.CheckedAt.Before(snapshot.CheckedAt) {
+		return false
+	}
+	return true
 }
 
 // signalGateConfigOf resolves a provider's signal-gate configuration from the

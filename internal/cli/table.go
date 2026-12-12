@@ -138,6 +138,19 @@ func writeMergedStatusText(w io.Writer, r service.MergedStatusReport, s styler) 
 		writeTable(w, rows)
 	}
 
+	for _, p := range r.Providers {
+		if p.DailyFreeEnergy == nil {
+			continue
+		}
+		daily := p.DailyFreeEnergy
+		fmt.Fprintf(w, "%s daily free energy: %.4g/%.4g kWh used; %.4g kWh remaining; resets %s",
+			p.Provider, daily.Used, daily.Included, daily.Remaining, daily.ResetAt.UTC().Format("2006-01-02 15:04 UTC"))
+		if len(daily.ModelLabels) > 0 {
+			fmt.Fprintf(w, "; models: %s", strings.Join(daily.ModelLabels, ", "))
+		}
+		fmt.Fprintln(w)
+	}
+
 	if len(r.Routes) > 0 {
 		fmt.Fprintln(w)
 		rows := [][]tableCell{{

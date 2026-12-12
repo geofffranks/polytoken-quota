@@ -32,6 +32,15 @@ type QuotaWindowReport struct {
 }
 
 // QuotaAttemptReport is the sanitized latest quota attempt.
+// DailyFreeEnergyReport is the separate informational daily promo allowance.
+type DailyFreeEnergyReport struct {
+	Included    float64   `json:"included_kwh"`
+	Used        float64   `json:"used_kwh"`
+	Remaining   float64   `json:"remaining_kwh"`
+	ResetAt     time.Time `json:"reset_at"`
+	ModelLabels []string  `json:"model_labels"`
+}
+
 type QuotaAttemptReport struct {
 	Status    quota.SourceStatus `json:"status"`
 	Error     string             `json:"error,omitempty"`
@@ -132,12 +141,13 @@ type ProviderProjection struct {
 	// use, evaluated now. Diagnostic-only: it is computed whether or not any
 	// gate engages, and is nil (omitted) when no snapshot exists or no window
 	// qualifies, never fabricated as zero.
-	Signal        *float64            `json:"signal,omitempty"`
-	Windows       []QuotaWindowReport `json:"windows,omitempty"`
-	NextResetAt   *time.Time          `json:"next_reset_at,omitempty"`
-	LatestAttempt *QuotaAttemptReport `json:"latest_attempt,omitempty"`
-	Usage         *UsageSummaryReport `json:"usage,omitempty"`
-	ResetCredits  *ResetCreditReport  `json:"reset_credits,omitempty"`
+	Signal          *float64               `json:"signal,omitempty"`
+	Windows         []QuotaWindowReport    `json:"windows,omitempty"`
+	NextResetAt     *time.Time             `json:"next_reset_at,omitempty"`
+	LatestAttempt   *QuotaAttemptReport    `json:"latest_attempt,omitempty"`
+	Usage           *UsageSummaryReport    `json:"usage,omitempty"`
+	DailyFreeEnergy *DailyFreeEnergyReport `json:"daily_free_energy,omitempty"`
+	ResetCredits    *ResetCreditReport     `json:"reset_credits,omitempty"`
 	// Gate carries the provider-only gate attribution; nil when quota holds
 	// no claim over this provider's enabled field (including legacy claims
 	// recorded before axis attribution, which keep today's presentation).
@@ -204,6 +214,7 @@ func projectProviders(desired policy.Desired, observed state.State, asOf time.Ti
 			entry.Freshness = classifyFreshness(ps.QuotaSnapshot.CheckedAt, ttl, asOf)
 			entry.Windows = windowsReport(ps.QuotaSnapshot)
 			entry.NextResetAt = quota.NextQuotaResetAt(ps.QuotaSnapshot.Windows, asOf)
+			entry.DailyFreeEnergy = dailyFreeEnergyReport(ps.QuotaSnapshot.DailyFreeEnergy, asOf)
 			if signal, ok := routing.ComputeSignal(ps.QuotaSnapshot, asOf); ok {
 				s := signal
 				entry.Signal = &s
@@ -269,6 +280,16 @@ func classifyFreshness(checkedAt time.Time, ttl time.Duration, asOf time.Time) F
 		return FreshnessStale
 	}
 	return FreshnessFresh
+}
+
+func dailyFreeEnergyReport(in *quota.DailyFreeEnergy, asOf time.Time) *DailyFreeEnergyReport {
+	if in == nil || !in.ResetAt.After(asOf) {
+		return nil
+	}
+	return &DailyFreeEnergyReport{
+		Included: in.Included, Used: in.Used, Remaining: in.Remaining,
+		ResetAt: in.ResetAt, ModelLabels: append([]string(nil), in.ModelLabels...),
+	}
 }
 
 func windowsReport(s *quota.QuotaSnapshot) []QuotaWindowReport {
@@ -372,6 +393,11 @@ func cloneProviders(in []ProviderProjection) []ProviderProjection {
 		out[i] = in[i]
 		out[i].Windows = cloneWindows(in[i].Windows)
 		out[i].NextResetAt = cloneTime(in[i].NextResetAt)
+		if in[i].DailyFreeEnergy != nil {
+			daily := *in[i].DailyFreeEnergy
+			daily.ModelLabels = append([]string(nil), in[i].DailyFreeEnergy.ModelLabels...)
+			out[i].DailyFreeEnergy = &daily
+		}
 		out[i].Signal = cloneFloat(in[i].Signal)
 		if in[i].LatestAttempt != nil {
 			attempt := *in[i].LatestAttempt
@@ -385,6 +411,15 @@ func cloneProviders(in []ProviderProjection) []ProviderProjection {
 }
 
 // cloneGateReport deep-copies a gate attribution report (nil stays nil).
+func cloneDailyFreeEnergy(in *DailyFreeEnergyReport) *DailyFreeEnergyReport {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.ModelLabels = append([]string(nil), in.ModelLabels...)
+	return &out
+}
+
 func cloneGateReport(in *GateReport) *GateReport {
 	if in == nil {
 		return nil

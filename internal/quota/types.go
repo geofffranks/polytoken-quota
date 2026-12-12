@@ -96,10 +96,25 @@ type QuotaSnapshot struct {
 	// Availability, or policy math.
 	Condition string
 
+	// DailyFreeEnergy is an informational Neuralwatt allowance. It is kept
+	// separate from Windows because the promotional pool does not define the
+	// provider's ordinary quota or routing signal.
+	DailyFreeEnergy *DailyFreeEnergy
+
 	// Codex-only additive observations. Optional reset-credit enrichment never
 	// changes Status or Availability, which remain ordinary-usage signals.
 	UsageSummary *CodexUsageSummary
 	ResetCredits *ResetCreditAttempt
+}
+
+// DailyFreeEnergy records Neuralwatt's separate daily promotional allowance.
+// ModelLabels are provider display labels, never model identifiers.
+type DailyFreeEnergy struct {
+	Included    float64
+	Used        float64
+	Remaining   float64
+	ResetAt     time.Time
+	ModelLabels []string
 }
 
 // UsageCredits is the ordinary /wham/usage credits object. Balance retains the

@@ -121,6 +121,23 @@ func TestMergedStatusTextLayout(t *testing.T) {
 	}
 }
 
+func TestMergedStatusTextShowsDailyFreeEnergySeparately(t *testing.T) {
+	reset := time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)
+	var out bytes.Buffer
+	writeMergedStatusText(&out, service.MergedStatusReport{Providers: []service.MergedStatusProvider{{
+		Provider: "neuralwatt", DailyFreeEnergy: &service.DailyFreeEnergyReport{
+			Included: 0.15, Used: 0.0421, Remaining: 0.1079, ResetAt: reset,
+			ModelLabels: []string{"DeepSeek-V4.1-Flash"},
+		},
+	}}}, styler{})
+	text := out.String()
+	for _, want := range []string{"neuralwatt daily free energy", "0.0421/0.15 kWh used", "0.1079 kWh remaining", "DeepSeek-V4.1-Flash", "2026-10-03 00:00 UTC"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status text missing %q: %s", want, text)
+		}
+	}
+}
+
 func TestMergedStatusTextHeaderVariants(t *testing.T) {
 	var out bytes.Buffer
 	writeMergedStatusText(&out, service.MergedStatusReport{RoutingEnabled: false}, styler{})

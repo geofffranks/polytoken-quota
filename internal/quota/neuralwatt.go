@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -157,13 +158,20 @@ func (n *NeuralwattSource) Fetch(ctx context.Context) (QuotaSnapshot, error) {
 	if unavailable {
 		availability = QuotaUnavailable
 	}
+	dailyEnergy, dailyErr := parseNeuralwattDailyFreeEnergy(resp.Body, checkedAt)
+	if dailyErr != nil {
+		// The daily promo is optional enrichment. Discard only that section;
+		// ordinary quota status and signal remain derived from the main fields.
+		dailyEnergy = nil
+	}
 	return QuotaSnapshot{
-		MappingID:    n.mappingID,
-		CheckedAt:    observedAt,
-		Windows:      windows,
-		Availability: availability,
-		Status:       status,
-		Condition:    condition,
+		MappingID:       n.mappingID,
+		CheckedAt:       observedAt,
+		Windows:         windows,
+		Availability:    availability,
+		Status:          status,
+		Condition:       condition,
+		DailyFreeEnergy: dailyEnergy,
 	}, nil
 }
 
@@ -172,10 +180,19 @@ func (n *NeuralwattSource) fail(reason string) QuotaSnapshot {
 }
 
 type neuralwattQuotaResponse struct {
-	SnapshotAt   string             `json:"snapshot_at"`
-	Balance      *neuralwattBalance `json:"balance"`
-	Subscription json.RawMessage    `json:"subscription"`
-	Key          *neuralwattKey     `json:"key"`
+	SnapshotAt      string             `json:"snapshot_at"`
+	Balance         *neuralwattBalance `json:"balance"`
+	Subscription    json.RawMessage    `json:"subscription"`
+	DailyFreeEnergy json.RawMessage    `json:"daily_free_energy"`
+	Key             *neuralwattKey     `json:"key"`
+}
+
+type neuralwattDailyFreeEnergy struct {
+	Included    *float64 `json:"kwh_included"`
+	Used        *float64 `json:"kwh_used"`
+	Remaining   *float64 `json:"kwh_remaining"`
+	ResetAt     *string  `json:"reset_at"`
+	ModelLabels []string `json:"model_labels"`
 }
 
 type neuralwattBalance struct {
@@ -265,6 +282,41 @@ func decodeNeuralwattSubscription(raw json.RawMessage) (*neuralwattSubscription,
 		}
 	}
 	return s, nil
+}
+
+func parseNeuralwattDailyFreeEnergy(body []byte, checkedAt time.Time) (*DailyFreeEnergy, error) {
+	var envelope struct {
+		Daily json.RawMessage `json:"daily_free_energy"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, errors.New("neuralwatt: invalid daily free energy")
+	}
+	if len(envelope.Daily) == 0 || string(envelope.Daily) == "null" {
+		return nil, nil
+	}
+	var daily neuralwattDailyFreeEnergy
+	if err := json.Unmarshal(envelope.Daily, &daily); err != nil || daily.Included == nil || daily.Used == nil || daily.Remaining == nil || daily.ResetAt == nil {
+		return nil, errors.New("neuralwatt: invalid daily free energy")
+	}
+	expectedRemaining := math.Max(0, *daily.Included-*daily.Used)
+	if !finiteNonNegative(*daily.Included) || !finiteNonNegative(*daily.Used) || !finiteNonNegative(*daily.Remaining) ||
+		*daily.Included <= 0 || *daily.Remaining > *daily.Included ||
+		!neuralwattValuesAgree(*daily.Remaining, expectedRemaining, *daily.Included) {
+		return nil, errors.New("neuralwatt: invalid daily free energy values")
+	}
+	reset, err := time.Parse(time.RFC3339, *daily.ResetAt)
+	if err != nil || !reset.After(checkedAt) {
+		return nil, errors.New("neuralwatt: invalid daily free energy reset")
+	}
+	labels := make([]string, 0, len(daily.ModelLabels))
+	for _, label := range daily.ModelLabels {
+		label = strings.TrimSpace(label)
+		if label == "" || len(label) > 128 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+			return nil, errors.New("neuralwatt: invalid daily free energy model label")
+		}
+		labels = append(labels, label)
+	}
+	return &DailyFreeEnergy{Included: *daily.Included, Used: *daily.Used, Remaining: *daily.Remaining, ResetAt: reset, ModelLabels: labels}, nil
 }
 
 func parseNeuralwattQuota(body []byte, checkedAt time.Time) (time.Time, []QuotaWindow, bool, bool, string, error) {

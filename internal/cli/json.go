@@ -66,9 +66,10 @@ type statusProviderJSON struct {
 	// the saved snapshot at as_of (routing.ComputeSignal, the ranking's own
 	// formula). Diagnostic-only — present whether or not any gate engages,
 	// omitted when not computable, and a real zero stays present.
-	Signal      *float64           `json:"signal,omitempty"`
-	Windows     []statusWindowJSON `json:"windows"`
-	NextResetAt string             `json:"next_reset_at,omitempty"`
+	Signal          *float64                       `json:"signal,omitempty"`
+	Windows         []statusWindowJSON             `json:"windows"`
+	DailyFreeEnergy *service.DailyFreeEnergyReport `json:"daily_free_energy,omitempty"`
+	NextResetAt     string                         `json:"next_reset_at,omitempty"`
 	// Condition names the adapter's sanitized out-of-quota condition behind a
 	// fail-closed snapshot, windowless or not; empty otherwise.
 	Condition string `json:"condition,omitempty"`
@@ -140,7 +141,7 @@ func statusEnvelope(r service.MergedStatusReport) statusJSON {
 			Provider: p.Provider, Status: p.Status, Rank: p.Rank,
 			OffPeak: p.OffPeak, Eligible: p.Eligible, Reason: p.Reason,
 			Condition: p.Condition, Freshness: string(p.Freshness), Signal: p.Signal,
-			Adapter: p.Adapter, ResetCredits: p.ResetCredits,
+			Adapter: p.Adapter, ResetCredits: p.ResetCredits, DailyFreeEnergy: p.DailyFreeEnergy,
 		}
 		if !p.CheckedAt.IsZero() {
 			pj.CheckedAt = p.CheckedAt.UTC().Format(time.RFC3339)
