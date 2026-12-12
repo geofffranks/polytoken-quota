@@ -127,6 +127,9 @@ func writeMergedStatusText(w io.Writer, r service.MergedStatusReport, s styler) 
 		})
 		for _, p := range providers {
 			quota, quotaStyle := formatMergedWindows(p, s)
+			if daily := p.DailyFreeEnergy; daily != nil && daily.Included > 0 {
+				quota += ", daily free energy " + energyUsagePercent(daily.Used, daily.Included)
+			}
 			rows = append(rows, []tableCell{
 				{text: p.Provider},
 				{text: p.Status, style: s.mergedStatusStyler(p.Status)},
@@ -136,19 +139,6 @@ func writeMergedStatusText(w io.Writer, r service.MergedStatusReport, s styler) 
 			})
 		}
 		writeTable(w, rows)
-	}
-
-	for _, p := range r.Providers {
-		if p.DailyFreeEnergy == nil {
-			continue
-		}
-		daily := p.DailyFreeEnergy
-		fmt.Fprintf(w, "%s daily free energy: %.4g/%.4g kWh used; %.4g kWh remaining; resets %s",
-			p.Provider, daily.Used, daily.Included, daily.Remaining, daily.ResetAt.UTC().Format("2006-01-02 15:04 UTC"))
-		if len(daily.ModelLabels) > 0 {
-			fmt.Fprintf(w, "; models: %s", strings.Join(daily.ModelLabels, ", "))
-		}
-		fmt.Fprintln(w)
 	}
 
 	if len(r.Routes) > 0 {
@@ -204,6 +194,8 @@ func formatMergedWindows(p service.MergedStatusProvider, s styler) (string, func
 		parts := make([]string, 0, len(p.Windows))
 		for _, win := range p.Windows {
 			switch {
+			case win.Name == "subscription_kwh" && win.Used != nil && win.Limit != nil && *win.Limit > 0:
+				parts = append(parts, win.Name+" "+energyUsagePercent(*win.Used, *win.Limit))
 			case win.Used != nil && win.Limit != nil:
 				parts = append(parts, fmt.Sprintf("%s %g/%g", win.Name, *win.Used, *win.Limit))
 			case win.UsagePercent != nil:
@@ -224,6 +216,10 @@ func formatMergedWindows(p service.MergedStatusProvider, s styler) (string, func
 		return "no data (unavailable)", s.dim
 	}
 	return "no data", s.dim
+}
+
+func energyUsagePercent(used, included float64) string {
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", used/included*100), ".0") + "%"
 }
 
 // formatMergedReset renders the earliest upcoming reset, or an em dash when
