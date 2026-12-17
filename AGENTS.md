@@ -60,7 +60,8 @@ Repository settings required for these workflows: enable **Allow auto-merge**; s
 | Race | `go test -race ./...` |
 | Vet | `go vet ./...` |
 | Fuzz | `go test -run=^$ -fuzz=<FuzzTarget> -fuzztime=20s` |
-| Workflow policy | `scripts/test-workflows.sh` |
+| Workflow policy | `scripts/test-workflows.sh` (requires PyYAML; `--self-test` also runs mutation fixtures) |
+| Release packaging validation | `scripts/test-release.sh` (no network or GitHub calls) |
 | Contract | `scripts/test-contract.sh` (opt-in external binary) |
 
 Contract tests invoke the real Polytoken binary against complete private staging roots; they are opt-in and never run as part of the default `go test ./...`. They require `POLYTOKEN_CONTRACT_BIN` (or `POLYTOKEN_BIN`) to name an executable supported Polytoken binary, and they must not target live configuration.

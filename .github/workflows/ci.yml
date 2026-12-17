@@ -51,6 +51,7 @@ jobs:
         run: go build ./...
       - name: Workflow and reporter policy fixtures
         run: |
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages PyYAML
           scripts/test-workflows.sh
           bash scripts/test-property-report.sh
       - name: SwiftBar plugin fixture tests
