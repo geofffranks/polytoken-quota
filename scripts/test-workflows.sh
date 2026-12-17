@@ -130,8 +130,8 @@ def effective_permissions(workflow, job):
     return perms
 
 
-def steps_with(node, needle):
-    """All steps under a job or an entire workflow whose run text contains needle."""
+def run_steps(node):
+    """Every step with a run string, under a job or an entire workflow."""
     jobs = node.get("jobs")
     if jobs is not None:
         candidates = [step for job in jobs.values() for step in job.get("steps") or []]
@@ -140,61 +140,85 @@ def steps_with(node, needle):
     return [
         step
         for step in candidates
-        if isinstance(step, dict) and isinstance(step.get("run"), str) and needle in step["run"]
+        if isinstance(step, dict) and isinstance(step.get("run"), str)
     ]
 
 
-def shell_command_lines(run):
-    """Logical shell lines: backslash continuations joined, blanks and comments dropped."""
-    logical = run.replace("\\\n", " ")
-    return [
-        line.strip()
-        for line in logical.split("\n")
-        if line.strip() and not line.strip().startswith("#")
-    ]
+def normalized_command_lines(run):
+    """Logical shell lines: continuations joined, then tabs and runs of spaces
+    collapsed to single spaces. Newline stays a command boundary, so command
+    recognition is insensitive to how a command is spaced or wrapped.
+    """
+    joined = run.replace("\\\n", " ")
+    lines = []
+    for line in joined.split("\n"):
+        collapsed = " ".join(line.split())
+        if collapsed and not collapsed.startswith("#"):
+            lines.append(collapsed)
+    return lines
 
 
 def shell_tokens(line):
-    """shlex tokens with inline comments removed; raises ValueError on bad quoting."""
-    return shlex.split(line, comments=True)
+    """shlex tokens with inline comments removed and unquoted shell operators
+    split into their own tokens, so operators attached to words are recognized
+    while quoted operator characters stay data. Raises ValueError on bad quoting."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    return list(lexer)
 
 
-SHELL_BOUNDARY_TOKENS = {"|", "||", "&&", ";", "&", ">", ">>", "<", "|&", "2>", "2>>"}
+OPERATOR_CHARS = "|();<>&"
+REDIRECT_OPERATORS = {"<", "<>", ">", ">>", ">&"}
+
+
+def is_shell_operator(token):
+    """True for an unquoted token made entirely of shell operator characters."""
+    return bool(token) and all(char in OPERATOR_CHARS for char in token)
 
 
 def first_command_span(tokens):
-    """Tokens up to the first shell boundary (pipeline, list, or redirect)."""
+    """Tokens up to the first shell boundary (pipeline, list, or operator)."""
     span = []
     for token in tokens:
-        if token in SHELL_BOUNDARY_TOKENS:
+        if is_shell_operator(token):
             break
         span.append(token)
     return span
 
 
 def command_occurrences(node, command):
-    """Total literal occurrences of `command` across every run block, whatever the shape."""
-    return sum(step["run"].count(command) for step in steps_with(node, command))
+    """Occurrences of the command word sequence across all normalized run blocks.
+
+    Counting runs over the whitespace-normalized text, so spacing or
+    continuation wrapping cannot hide an occurrence. Substring counting
+    over-approximates (e.g. inside substitutions or quotes), which the
+    exactly-once checks then reject because the extra occurrence cannot be
+    classified — failing closed instead of ignoring it.
+    """
+    phrase = " ".join(command.split())
+    total = 0
+    for step in run_steps(node):
+        for line in normalized_command_lines(step["run"]):
+            total += line.count(phrase)
+    return total
 
 
 def command_invocations(node, command):
-    """Every classified literal invocation of `command` under a job or workflow.
+    """Classified literal invocations of `command` under a job or workflow.
 
-    One entry per command occurrence the supported parser can classify (the
-    command at position zero of a logical line). Lines that fail shell
-    tokenization are represented as None. The exactly-once checks compare
-    command_occurrences(node, command) against this list, so any occurrence in
-    an unrecognized shape — conditionals, command substitutions, mid-line
-    commands — fails closed instead of being ignored.
+    One entry per occurrence recognized at position zero of a normalized
+    command line. Occurrences in other shapes are still counted by
+    command_occurrences(), so the exactly-once checks comparing the two fail
+    closed instead of ignoring them.
     """
     prefix = command.split()
     invocations = []
-    for step in steps_with(node, command):
-        for line in shell_command_lines(step["run"]):
+    for step in run_steps(node):
+        for line in normalized_command_lines(step["run"]):
             try:
                 tokens = shell_tokens(line)
             except ValueError:
-                invocations.append(None)
                 continue
             if tokens[: len(prefix)] == prefix:
                 invocations.append(tokens)
@@ -482,11 +506,17 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     check(
         len(release_upload_invocations) == 1
         and len(publish_upload_invocations) == 1
-        and all(invocation is not None for invocation in release_upload_invocations)
         and command_occurrences(release, "gh release upload") == len(release_upload_invocations),
         "only the publish job uploads release assets, as a single parseable invocation",
     )
-    if publish_upload_invocations and publish_upload_invocations[0] is not None:
+    if publish_upload_invocations:
+        # The approved upload form contains no redirection, so any redirection
+        # in the invocation — which would otherwise let trailing operands hide
+        # past a span boundary — is rejected outright.
+        check(
+            not any(token in REDIRECT_OPERATORS for token in publish_upload_invocations[0]),
+            "the publish upload invocation uses no shell redirections",
+        )
         operands = upload_asset_operands(first_command_span(publish_upload_invocations[0])[3:])
         check(
             operands is not None and sorted(operands) == sorted(EXPECTED_ASSETS),
@@ -914,6 +944,22 @@ if self_test:
         "the publish upload lists exactly the four archives plus checksums.txt as operands",
     )
 
+    def publish_redirect_trailing_operand(data):
+        # A redirection consumes its target but does not end the command, so a
+        # trailing operand could otherwise hide past the span boundary; the
+        # approved upload form uses no redirections and is rejected outright.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace(
+                    '--repo "$GITHUB_REPOSITORY" --clobber',
+                    '--repo "$GITHUB_REPOSITORY" --clobber > /dev/null SHA256SUMS-extra.txt',
+                )
+    malicious_case(
+        "publish-redirect-trailing-operand",
+        when("release.yml", publish_redirect_trailing_operand),
+        "the publish upload invocation uses no shell redirections",
+    )
+
     def publish_conditional_upload(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
@@ -927,6 +973,22 @@ if self_test:
         "only the publish job uploads release assets, as a single parseable invocation",
     )
 
+    def publish_continuation_split_upload(data):
+        # The second upload's raw text never contains the single-space command
+        # phrase, so only whitespace-normalized recognition across every run
+        # block can count it.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": "gh release \\\n  upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber\n",
+            }
+        )
+    malicious_case(
+        "publish-continuation-split-upload",
+        when("release.yml", publish_continuation_split_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
     def weekly_second_enumeration(data):
         for step in data["jobs"]["release"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
@@ -934,6 +996,22 @@ if self_test:
     malicious_case(
         "weekly-same-step-second-enumeration",
         when("weekly-patch-release.yml", weekly_second_enumeration),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+
+    def weekly_spaced_second_enumeration(data):
+        # Tab and multi-space spacing keeps the raw single-space command phrase
+        # out of the second step entirely; normalized recognition must still
+        # count the enumeration.
+        data["jobs"]["release"]["steps"].append(
+            {
+                "name": "Second enumeration",
+                "run": "\tgh  release\tlist --repo \"$GITHUB_REPOSITORY\" --limit 1 >/dev/null\n",
+            }
+        )
+    malicious_case(
+        "weekly-spaced-second-enumeration",
+        when("weekly-patch-release.yml", weekly_spaced_second_enumeration),
         "weekly release enumerates GitHub releases exactly once",
     )
 
@@ -972,6 +1050,22 @@ if self_test:
     malicious_case(
         "weekly-flag-via-pipeline-command",
         when("weekly-patch-release.yml", weekly_flag_via_pipeline_command),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
+
+    def weekly_attached_pipe_enumeration(data):
+        # An unquoted pipe attached to the preceding word must still end the
+        # command span, so the later command's flags are not attributed to gh.
+        for job in data["jobs"].values():
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace(
+                        "--limit 1000 --exclude-drafts",
+                        "--limit 1000|cat --exclude-drafts",
+                    )
+    malicious_case(
+        "weekly-attached-pipe-enumeration",
+        when("weekly-patch-release.yml", weekly_attached_pipe_enumeration),
         "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
     )
 
