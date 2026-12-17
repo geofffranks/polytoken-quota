@@ -37,6 +37,7 @@ fi
 python3 - "$repo_root" "$self_test" <<'PY'
 import pathlib
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -61,7 +62,13 @@ RELEASE_UPLOAD_PATH = "polytoken-quota-${{ matrix.os }}-${{ matrix.arch }}.tar.g
 RELEASE_TAG_PREDICATE = r"^v?[0-9]+\.[0-9]+\.[0-9]+$"
 WEEKLY_TAG_FILTER = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
 RELEASE_CONCURRENCY_GROUP = "release-${{ inputs.tag || github.event.release.tag_name }}"
-FILENAME_TOKEN = re.compile(r"^[A-Za-z0-9._-]+\.[A-Za-z0-9]+$")
+REPORT_PROVENANCE_CONDITION = (
+    "always() && github.repository == 'geofffranks/polytoken-quota' && github.ref == 'refs/heads/main'"
+    " && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'"
+    " && github.ref == 'refs/heads/main'))"
+    " && (needs.filesystem-linux.result == 'failure' || needs.filesystem-macos.result == 'failure'"
+    " || needs.linux-rapid.result == 'failure' || needs.fuzz.result == 'failure')"
+)
 
 ALLOWED_TRIGGERS = {
     "ci.yml": {"push", "pull_request"},
@@ -135,6 +142,60 @@ def steps_with(node, needle):
         for step in candidates
         if isinstance(step, dict) and isinstance(step.get("run"), str) and needle in step["run"]
     ]
+
+
+def shell_command_lines(run):
+    """Logical shell lines: backslash continuations joined, blanks and comments dropped."""
+    logical = run.replace("\\\n", " ")
+    return [
+        line.strip()
+        for line in logical.split("\n")
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def command_invocations(node, command):
+    """Every literal invocation of `command` under a job or workflow, shlex-tokenized.
+
+    One entry per command occurrence rather than per step, so a second
+    invocation inside the same run block is still counted. A line containing
+    the command that fails shell tokenization is represented as None.
+    """
+    prefix = command.split()
+    invocations = []
+    for step in steps_with(node, command):
+        for line in shell_command_lines(step["run"]):
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                if command in line:
+                    invocations.append(None)
+                continue
+            if tokens[: len(prefix)] == prefix:
+                invocations.append(tokens)
+    return invocations
+
+
+UPLOAD_OPTIONS_WITH_VALUE = {"--repo"}
+UPLOAD_FLAGS = {"--clobber"}
+
+
+def upload_asset_operands(tokens):
+    """Consume the tag operand and known upload options; return the remaining operands."""
+    if not tokens or tokens[0].startswith("-"):
+        return None
+    operands = []
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in UPLOAD_OPTIONS_WITH_VALUE:
+            index += 2
+        elif token in UPLOAD_FLAGS:
+            index += 1
+        else:
+            operands.append(token)
+            index += 1
+    return operands
 
 
 def check_all(workflow_dir, dependabot_file, package_script, check):
@@ -261,11 +322,10 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         re.search(r"issues\.update\(|\.rest\.repos\.|createOrUpdateFileContents|git ", script_text) is None,
         "the reporter script never edits issue bodies or repository content",
     )
-    report_if = str(report_job.get("if") or "")
+    report_if = " ".join(str(report_job.get("if") or "").split())
     check(
-        "github.ref == 'refs/heads/main'" in report_if
-        and "github.repository == 'geofffranks/polytoken-quota'" in report_if,
-        "the reporter provenance gate pins the default branch and trusted repository with the intended comparison",
+        report_if == REPORT_PROVENANCE_CONDITION,
+        "the reporter provenance gate is exactly the approved condition, including always() and the && conjunctions",
     )
     for name, job in pd_jobs.items():
         if name == "report":
@@ -346,16 +406,18 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "release runs the native binary --version check only where the runner matches",
     )
     check(effective_permissions(release, build) == {"contents": "read"}, "build has only read access")
-    build_uploads = [
-        step
-        for step in build.get("steps") or []
+    artifact_uploads = [
+        (name, step)
+        for name, job in release_jobs.items()
+        for step in job.get("steps") or []
         if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@")
     ]
     check(
-        len(build_uploads) == 1
-        and (build_uploads[0].get("with") or {}).get("path") == RELEASE_UPLOAD_PATH
-        and (build_uploads[0].get("with") or {}).get("if-no-files-found") == "error",
-        "the release build uploads exactly one archive artifact at the exact scoped path",
+        len(artifact_uploads) == 1
+        and artifact_uploads[0][0] == "build"
+        and (artifact_uploads[0][1].get("with") or {}).get("path") == RELEASE_UPLOAD_PATH
+        and (artifact_uploads[0][1].get("with") or {}).get("if-no-files-found") == "error",
+        "the release workflow uploads exactly one artifact: the build step at the exact per-matrix path",
     )
     publish = release_jobs.get("publish") or {}
     check(
@@ -363,6 +425,12 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "publish runs only after successful preflight and build",
     )
     check(publish.get("permissions") == {"contents": "write"}, "publish declares exactly contents write permission")
+    for name, job in release_jobs.items():
+        expected = {"contents": "write"} if name == "publish" else {"contents": "read"}
+        check(
+            effective_permissions(release, job) == expected,
+            f"release job {name} has effectively only {'contents write' if name == 'publish' else 'read'} permissions",
+        )
     publish_steps = publish.get("steps") or []
     check(
         not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in publish_steps),
@@ -374,19 +442,22 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         and "checksums.txt" in publish_text,
         "publish validates the exact downloaded archive names",
     )
-    # Every upload invocation must list exactly the five expected assets; the
-    # check is token-level, so an asset with any other extension is rejected.
-    upload_steps = steps_with(publish, "gh release upload")
-    all_release_upload_steps = steps_with(release, "gh release upload")
+    # Each literal gh release upload invocation must list exactly the five
+    # expected assets as its remaining operands once the tag and known options
+    # are consumed, so extensionless or path-qualified extras cannot hide.
+    release_upload_invocations = command_invocations(release, "gh release upload")
+    publish_upload_invocations = command_invocations(publish, "gh release upload")
     check(
-        bool(upload_steps) and len(all_release_upload_steps) == len(upload_steps),
-        "only the publish job uploads release assets",
+        len(release_upload_invocations) == 1
+        and len(publish_upload_invocations) == 1
+        and all(invocation is not None for invocation in release_upload_invocations),
+        "only the publish job uploads release assets, as a single parseable invocation",
     )
-    for index, step in enumerate(upload_steps):
-        file_tokens = {token for token in step["run"].split() if FILENAME_TOKEN.match(token)}
+    if publish_upload_invocations and publish_upload_invocations[0] is not None:
+        operands = upload_asset_operands(publish_upload_invocations[0][3:])
         check(
-            file_tokens == EXPECTED_ASSETS,
-            f"publish upload {index} lists exactly the four archives plus checksums.txt",
+            operands is not None and set(operands) == EXPECTED_ASSETS,
+            "the publish upload lists exactly the four archives plus checksums.txt as operands",
         )
 
     weekly = parsed["weekly-patch-release.yml"]
@@ -416,12 +487,16 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "Refusing to create the first release" in weekly_text,
         "weekly release refuses to create the first release",
     )
-    # The enumeration command's effective arguments are checked token-level, so
-    # a disabled exclusion (--exclude-drafts=false) cannot pass.
-    list_steps = steps_with(weekly, "gh release list")
-    check(len(list_steps) == 1, "weekly release enumerates GitHub releases exactly once")
-    if list_steps:
-        list_tokens = list_steps[0]["run"].split()
+    # The enumeration command is counted per invocation inside run blocks, so a
+    # second `gh release list` in the same step cannot borrow the first's flags,
+    # and a disabled exclusion (--exclude-drafts=false) cannot pass.
+    list_invocations = command_invocations(weekly, "gh release list")
+    check(
+        len(list_invocations) == 1 and all(invocation is not None for invocation in list_invocations),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+    if list_invocations and list_invocations[0] is not None:
+        list_tokens = list_invocations[0]
         check(
             "--exclude-drafts" in list_tokens
             and "--exclude-pre-releases" in list_tokens
@@ -679,6 +754,49 @@ if self_test:
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
                 step["with"]["path"] = "."
     malicious_case("release-broadened-upload-path", when("release.yml", release_broadened_upload))
+
+    def reporter_or_conjunction(data):
+        data["jobs"]["report"]["if"] = str(data["jobs"]["report"]["if"]).replace(
+            "geofffranks/polytoken-quota' && github.ref",
+            "geofffranks/polytoken-quota' || github.ref",
+        )
+    malicious_case("reporter-or-provenance-conjunction", when("property-discovery.yml", reporter_or_conjunction))
+
+    def release_fourth_job_write_override(data):
+        data["jobs"]["attest"] = {
+            "needs": "build",
+            "permissions": {"contents": "write"},
+            "steps": [{"name": "Attest", "run": "echo attest"}],
+        }
+    malicious_case("release-fourth-job-write-override", when("release.yml", release_fourth_job_write_override))
+
+    def release_publish_artifact_upload(data):
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Also upload the downloaded archives",
+                "uses": "actions/upload-artifact@v7",
+                "with": {"name": "downloaded-archives", "path": "."},
+            }
+        )
+    malicious_case("release-second-job-artifact-upload", when("release.yml", release_publish_artifact_upload))
+
+    def publish_extensionless_extra_operand(data):
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                step["run"] = step["run"].replace("checksums.txt \\\n", "checksums.txt LICENSE \\\n")
+    malicious_case("publish-extensionless-extra-operand", when("release.yml", publish_extensionless_extra_operand))
+
+    def publish_path_qualified_extra_operand(data):
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                step["run"] = step["run"].replace("checksums.txt \\\n", "checksums.txt dist/manifest.json \\\n")
+    malicious_case("publish-path-qualified-extra-operand", when("release.yml", publish_path_qualified_extra_operand))
+
+    def weekly_second_enumeration(data):
+        for step in data["jobs"]["release"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
+                step["run"] = step["run"] + "gh release list --repo \"$GITHUB_REPOSITORY\" --limit 1 >/dev/null\n"
+    malicious_case("weekly-same-step-second-enumeration", when("weekly-patch-release.yml", weekly_second_enumeration))
 
     def weekly_forbidden_trigger(data):
         block = data.get(True, data.get("on"))
