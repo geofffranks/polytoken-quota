@@ -11,7 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.event.release.tag_name }}
@@ -23,6 +23,8 @@ env:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.release-tag.outputs.tag }}
     steps:
@@ -49,6 +51,8 @@ jobs:
   build:
     needs: preflight
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +65,7 @@ jobs:
             arch: arm64
           - os: linux
             arch: amd64
+            native: true
     steps:
       - name: Check out release tag
         uses: actions/checkout@v7
@@ -71,32 +76,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build and package
+      - name: Build, package, and inspect the archive
         env:
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: 0
+          NATIVE: ${{ matrix.native }}
           TAG: ${{ needs.preflight.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH=0
-          archive="polytoken-quota-${GOOS}-${GOARCH}.tar.gz"
-          staging="$(mktemp -d)"
-          trap 'rm -rf "$staging"' EXIT
-          install -m 0755 /dev/null "$staging/polytoken-quota"
-          go build -trimpath -ldflags '-buildid= -w -X main.Version='"$TAG" -o "$staging/polytoken-quota" ./cmd/polytoken-quota
-          printf '%s\n' "$TAG" > "$staging/VERSION"
-          chmod 0755 "$staging/polytoken-quota"
-          chmod 0644 "$staging/VERSION"
-          package_archive() {
-            if tar --version 2>/dev/null | grep -q 'GNU tar'; then
-              tar --format=ustar --mtime='1970-01-01 00:00:00' --owner=0 --group=0 --numeric-owner --mode='u+rw,go+r-w' -cf - VERSION polytoken-quota
-            else
-              tar --format=ustar --mtime='1970-01-01 00:00:00' --uid=0 --gid=0 --uname='' --gname='' -cf - VERSION polytoken-quota
-            fi
-          }
-          (cd "$staging" && package_archive | gzip -n > "$GITHUB_WORKSPACE/$archive")
+          args=(build --os "$GOOS" --arch "$GOARCH" --tag "$TAG" --out "$GITHUB_WORKSPACE")
+          if [[ "$NATIVE" == 'true' ]]; then
+            args+=(--version-check)
+          fi
+          scripts/package-release.sh "${args[@]}"
       - name: Upload archive artifact
         uses: actions/upload-artifact@v7
         with:
@@ -107,22 +100,45 @@ jobs:
   publish:
     needs: [preflight, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download archives
         uses: actions/download-artifact@v8
         with:
           pattern: archive-*
           merge-multiple: true
-      - name: Create checksums
+      - name: Validate downloaded archives and create checksums
         shell: bash
         run: |
           set -euo pipefail
+          expected=(
+            polytoken-quota-darwin-arm64.tar.gz
+            polytoken-quota-darwin-amd64.tar.gz
+            polytoken-quota-linux-arm64.tar.gz
+            polytoken-quota-linux-amd64.tar.gz
+          )
+          for archive in "${expected[@]}"; do
+            [[ -f "$archive" ]] || { echo "missing downloaded archive: $archive" >&2; exit 1; }
+          done
           shopt -s nullglob
           archives=(polytoken-quota-*.tar.gz)
-          test "${#archives[@]}" -eq 4
-          sha256sum polytoken-quota-*.tar.gz > checksums.txt
+          shopt -u nullglob
+          test "${#archives[@]}" -eq 4 || {
+            echo "expected exactly four downloaded archives, found ${#archives[@]}" >&2
+            exit 1
+          }
+          sha256sum "${expected[@]}" > checksums.txt
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
-        run: gh release upload "$TAG" polytoken-quota-*.tar.gz checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            polytoken-quota-darwin-arm64.tar.gz \
+            polytoken-quota-darwin-amd64.tar.gz \
+            polytoken-quota-linux-arm64.tar.gz \
+            polytoken-quota-linux-amd64.tar.gz \
+            checksums.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
