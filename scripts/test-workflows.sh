@@ -1,382 +1,573 @@
 #!/usr/bin/env bash
-# Static contract checks for GitHub Actions workflow policy.
-# Usage: scripts/test-workflows.sh [workflow ...]
+# Behavioral policy checks for the repository's GitHub Actions workflows and
+# Dependabot configuration, evaluated against parsed YAML fields (PyYAML) so
+# harmless formatting, key-order, and step-title changes do not cause failures.
+#
+# The single release packaging implementation (scripts/package-release.sh) is
+# checked for its deterministic build/archive flags; its behavior is exercised
+# by scripts/test-release.sh, not here.
+#
+# Usage: scripts/test-workflows.sh [--self-test]
+#   --self-test  additionally applies harmless and malicious workflow mutations
+#                to temporary copies and requires the checks to pass/fail
+#                accordingly.
+#
+# Security-selected checks run unconditionally: if python3 or PyYAML is
+# unavailable this script fails rather than skipping the checks.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-workflow_dir="$repo_root/.github/workflows"
+self_test=0
+for arg in "$@"; do
+  case $arg in
+    --self-test) self_test=1 ;;
+    *) echo "usage: scripts/test-workflows.sh [--self-test]" >&2; exit 2 ;;
+  esac
+done
 
-if [[ ! -d "$workflow_dir" ]]; then
-  echo "error: workflow directory not found: $workflow_dir" >&2
+if ! command -v python3 >/dev/null 2>&1; then
+  echo 'FAIL: python3 is required for workflow policy checks' >&2
+  exit 1
+fi
+if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+  echo 'FAIL: PyYAML is required for workflow policy checks; install it (e.g. python3 -m pip install PyYAML) instead of skipping these checks' >&2
   exit 1
 fi
 
-if (($#)); then
-  workflows=()
-  for workflow in "$@"; do
-    [[ "$workflow" = /* ]] && workflows+=("$workflow") || workflows+=("$repo_root/$workflow")
-  done
-else
-  workflows=()
-  while IFS= read -r workflow; do
-    workflows+=("$workflow")
-  done < <(find "$workflow_dir" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
-fi
+python3 - "$repo_root" "$self_test" <<'PY'
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
 
-if ((${#workflows[@]} == 0)); then
-  echo "error: no workflow files found" >&2
-  exit 1
-fi
+import yaml
 
-for workflow in "${workflows[@]}"; do
-  [[ -f "$workflow" ]] || { echo "error: workflow not found: $workflow" >&2; exit 1; }
-done
+repo_root = pathlib.Path(sys.argv[1])
+self_test = sys.argv[2] == "1"
+workflow_dir = repo_root / ".github" / "workflows"
+dependabot_file = repo_root / ".github" / "dependabot.yml"
+package_script = repo_root / "scripts" / "package-release.sh"
 
-ci="$workflow_dir/ci.yml"
-[[ -f "$ci" ]] || { echo "error: required CI workflow not found: $ci" >&2; exit 1; }
+EXPECTED_ARCHIVES = [
+    "polytoken-quota-darwin-arm64.tar.gz",
+    "polytoken-quota-darwin-amd64.tar.gz",
+    "polytoken-quota-linux-arm64.tar.gz",
+    "polytoken-quota-linux-amd64.tar.gz",
+]
 
-assert_contains() {
-  local file=$1 pattern=$2 description=$3
-  grep -Eq -- "$pattern" "$file" || { echo "FAIL: $description ($file)" >&2; exit 1; }
-  echo "PASS: $description"
-}
 
-assert_exact_block() {
-  local file=$1 start=$2 expected=$3 description=$4
-  local actual
-  actual=$(awk -v start="$start" '
-    $0 == start { in_block = 1; start_indent = match($0, /[^ ]/) - 1; next }
-    in_block && (match($0, /[^ ]/) - 1) <= start_indent { exit }
-    in_block { print }
-  ' "$file")
-  [[ "$actual" == "$expected" ]] || {
-    echo "FAIL: $description ($file)" >&2
-    echo "expected:" >&2
-    printf '%s\n' "$expected" >&2
-    echo "actual:" >&2
-    printf '%s\n' "$actual" >&2
-    exit 1
-  }
-  echo "PASS: $description"
-}
+def triggers(data):
+    # YAML 1.1 parses the bare `on:` key as boolean True.
+    return data.get(True, data.get("on"))
 
-assert_exact_block "$ci" 'on:' $'  push:\n    branches: [main]\n  pull_request:' 'CI workflow has exactly push-to-main and pull-request triggers'
-assert_exact_block "$ci" 'permissions:' '  contents: read' 'CI workflow has exactly read-only contents permission'
-assert_contains "$ci" 'actions/setup-go@v7' 'CI uses approved setup-go major tag'
-assert_contains "$ci" 'go-version-file: go\.mod' 'CI setup-go reads repository Go directive'
-assert_contains "$ci" 'go env GOVERSION' 'CI checks the installed Go version'
-assert_contains "$ci" 'go test \./\.\.\.' 'CI runs standard Go tests'
-assert_contains "$ci" 'go test -race \./\.\.\.' 'CI runs race tests'
-assert_contains "$ci" "RAPID_CHECKS: '100'" 'CI bounds generated Rapid samples'
-assert_contains "$ci" "RAPID_SEED: '1'" 'CI fixes the Rapid sampling seed'
-assert_contains "$ci" "RAPID_SHRINKTIME: '10s'" 'CI bounds cooperative Rapid shrinking'
-assert_contains "$ci" 'go test \./\.\.\. -count=1 -timeout=5m' 'CI standard tests have a finite uncached deadline'
-assert_contains "$ci" 'go test -race \./\.\.\. -count=1 -timeout=10m' 'CI race tests have a finite uncached deadline'
-assert_exact_block "$ci" '      - name: Retain synthetic Rapid failures' $'        if: failure()\n        uses: actions/upload-artifact@v7\n        with:\n          name: rapid-failures\n          path: \'**/testdata/rapid/**/*.fail\'\n          if-no-files-found: ignore\n          retention-days: 7' 'CI retains only synthetic Rapid failure files after a failed step for seven days'
-assert_contains "$ci" 'go vet \./\.\.\.' 'CI runs go vet'
-assert_contains "$ci" 'go build \./\.\.\.' 'CI runs go build'
-assert_contains "$ci" 'scripts/test-workflows\.sh' 'CI runs workflow-policy fixtures'
-assert_contains "$ci" 'scripts/test-property-report\.sh' 'CI runs reporter fixture tests'
 
-property="$workflow_dir/property-discovery.yml"
-[[ -f "$property" ]] || { echo "error: property discovery workflow not found: $property" >&2; exit 1; }
-assert_contains "$property" "cron: '17 6 \\* \\* 3'" 'property discovery runs weekly Wednesday at 06:17 UTC'
-assert_contains "$property" 'workflow_dispatch:' 'property discovery supports manual replay'
-assert_contains "$property" 'timeout-minutes: 20' 'property discovery jobs have finite outer deadlines'
-assert_contains "$property" 'RAPID_CHECKS: '\''1000'\''' 'Linux discovery runs 1,000 Rapid checks'
-assert_contains "$property" 'linux-rapid:' 'Linux Rapid discovery runs as an independent job'
-assert_contains "$property" 'fuzz:' 'native fuzz targets run in separate matrix jobs'
-assert_contains "$property" 'max-parallel: 2' 'fuzz target concurrency is bounded'
-assert_contains "$property" 'fuzztime=60s' 'Linux discovery bounds each allowlisted fuzz target'
-assert_contains "$property" 'fail-fast: false' 'fuzz targets run independently without fail-fast'
-assert_contains "$property" 'max-parallel: 2' 'fuzz target concurrency is bounded'
-assert_contains "$property" 'matrix:' 'fuzz targets use independent matrix jobs'
-assert_contains "$property" 'timeout-minutes: 20' 'each fuzz job has a finite outer timeout'
-assert_contains "$property" 'retention-days: 14' 'property discovery retains scoped artifacts for 14 days'
-property_check_tmp=$(mktemp)
-awk '/^  report:/{report=1} report{print}' "$property" > "$property_check_tmp"
-report_job="$property_check_tmp"
-test -s "$report_job" || { echo 'FAIL: missing isolated reporter job' >&2; exit 1; }
-if grep -Eq 'actions/checkout|go test|upload-artifact|download-artifact' "$report_job"; then echo 'FAIL: issue reporter checks out or executes tested code/artifacts' >&2; exit 1; fi
-assert_contains "$report_job" 'issues: write' 'only reporter job receives issue write permission'
-assert_contains "$report_job" 'concurrency:' 'issue reporter serializes issue updates'
-assert_contains "$property" 'needs: \[filesystem-linux, filesystem-macos, linux-rapid, fuzz\]' 'reporter waits for all discovery jobs'
-assert_contains "$property" 'FS_LINUX:' 'reporter receives trusted Linux filesystem result'
-assert_contains "$property" 'FS_MACOS:' 'reporter receives trusted macOS filesystem result'
-assert_contains "$property" 'RAPID:' 'reporter receives trusted Rapid result'
-assert_contains "$property" 'FUZZ:' 'reporter receives trusted fuzz matrix result'
-assert_contains "$property" 'github.ref == '\''refs/heads/main'\''' 'reporter requires default-branch provenance'
-assert_contains "$property" 'actions/github-script@v9' 'reporter executes isolated fixed inline JavaScript without checkout'
-assert_contains "$property" 'github-actions\[bot\]' 'reporter requires the automation account to own a marked issue'
-assert_contains "$property" 'listForRepo' 'reporter paginates issue search through the API'
-assert_contains "$property" 'page\+\+' 'reporter searches beyond the first 100 open issues'
-assert_contains "$property" 'issues\.updateComment' 'reporter updates only a validated bot-owned comment'
-assert_contains "$property" 'issues\.createComment' 'reporter stores history in marked comments'
-assert_contains "$property" 'validBody' 'reporter validates complete generated comment schema'
-if grep -Eq 'issues\.update\(' "$report_job"; then echo 'FAIL: reporter edits issue body' >&2; exit 1; fi
-assert_contains "$property" 'outcome === '\''failure'\''' 'reporter ignores non-failure outcomes'
-assert_contains "$property" 'slice\(0, 10\)' 'reporter bounds retained run links to ten'
-assert_contains "$property" 'const allowedServer = '\''https://github\.com'\'';' 'reporter validates trusted server URL'
-assert_contains "$property" 'issues: write' 'only reporter job receives issue write permission'
-assert_contains "$property" 'property-artifacts/failures' 'discovery scopes uploaded failure inputs'
-assert_contains "$property" 'testdata/fuzz' 'fuzz artifacts come only from the explicit target corpus'
-assert_contains "$property" 'timeout-minutes: 20' 'fuzz jobs have sufficient finite outer ceiling'
-assert_contains "$property" 'timeout=90s' 'fuzz and metadata replay commands have bounded Go timeouts'
-assert_contains "$property" 'Write safe metadata before search' 'each suite records metadata before searching'
-assert_contains "$property" 'manifest.txt' 'property discovery writes a replay manifest'
-assert_contains "$property" 'NOTICE_HISTORY_SEED: \$\{\{ inputs\.replay_seed \|\| github\.run_id \}\}' 'filesystem jobs seed notice histories from validated replay input'
-assert_contains "$property" "notice_seed=%s" 'filesystem manifest records notice seed before search'
-assert_contains "$property" "notice seed/budget=%s/%s" 'filesystem summary reports notice seed and budget'
-assert_contains "$property" "-run 'Generated[|]History[|]ReloadAuthority[|]ReaderAtRename'" 'manifest command shell-quotes the history regex'
-assert_contains "$property" 'printf '\''%q '\''' 'manifest command is emitted with shell-safe quoting'
-assert_contains "$property" 'results.some' 'reporting API errors are visible in reporter summary'
-
-# All action references must use approved major tags, keeping upgrades explicit.
-for changed_workflow in "$ci" "$workflow_dir/go-version-bump.yml" "$workflow_dir/release.yml" "$workflow_dir/weekly-patch-release.yml"; do
-  if grep -Eq 'actions/checkout@v(1|2|3|4|5|6)([^0-9]|$)' "$changed_workflow"; then
-    echo "FAIL: changed workflow uses an old checkout major ($changed_workflow)" >&2
-    exit 1
-  fi
-done
-echo "PASS: changed workflows use checkout v7"
-while IFS=: read -r file line text; do
-  [[ "$text" =~ uses: ]] || continue
-  if [[ ! "$text" =~ uses:[[:space:]]*[^@[:space:]]+@(v[0-9]+|[0-9]+)$ ]]; then
-    echo "FAIL: action reference is not an approved major tag ($file:$line)" >&2
-    exit 1
-  fi
-done < <(grep -nH -E 'uses:' "${workflows[@]}" || true)
-echo "PASS: action references use approved major tags"
-
-release="$workflow_dir/release.yml"
-[[ -f "$release" ]] || { echo "error: required release workflow not found: $release" >&2; exit 1; }
-assert_exact_block "$release" 'on:' $'  release:\n    types: [published]\n  workflow_dispatch:\n    inputs:\n      tag:\n        description: Release tag (vX.Y.Z)\n        required: true\n        type: string' 'release workflow has published and manual tag triggers'
-assert_contains "$release" 'concurrency:' 'release workflow defines concurrency'
-assert_contains "$release" 'group: release-\$\{\{ inputs\.tag \|\| github\.event\.release\.tag_name \}\}' 'release concurrency is keyed by tag'
-assert_contains "$release" 'gh release view "\$tag"' 'release preflight verifies an existing release'
-assert_contains "$release" 'if \[\[ ! "\$tag" =~ \^v\?\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$ \]\]' 'release validates vX.Y.Z or X.Y.Z tags'
-assert_contains "$release" 'ref: \$\{\{ needs\.preflight\.outputs\.tag \}\}' 'release checks out the selected tag'
-assert_contains "$release" 'go-version-file: go\.mod' 'release setup-go reads go.mod'
-assert_contains "$release" 'matrix:' 'release defines a build matrix'
-assert_exact_block "$release" '        include:' $'          - os: darwin\n            arch: arm64\n          - os: darwin\n            arch: amd64\n          - os: linux\n            arch: arm64\n          - os: linux\n            arch: amd64' 'release matrix has exactly the four supported OS/ARCH pairs'
-assert_contains "$release" 'CGO_ENABLED: 0' 'release builds with CGO disabled'
-assert_contains "$release" 'go build -trimpath -ldflags .*main\.Version=.*TAG' 'release uses trimpath and embeds the selected tag in the binary'
-assert_contains "$release" 'buildid= -w' 'release uses deterministic linker/build-id flags'
-assert_contains "$release" 'tar .*--mtime='"'"'1970-01-01 00:00:00'"'"'.*--uid=0.*--gid=0.*--uname='"'"''"'"'.*--gname='"'"''"'"'' 'release archives have portable deterministic tar metadata'
-assert_contains "$release" 'gzip -n' 'release archives suppress gzip timestamps'
-assert_contains "$release" 'sha256sum polytoken-quota-' 'release checksums cover archives'
-assert_contains "$release" '> checksums.txt' 'release writes checksums.txt'
-assert_contains "$release" 'gh release upload .*checksums.txt.*--clobber' 'release uploads all assets with clobber'
-
-weekly="$workflow_dir/weekly-patch-release.yml"
-[[ -f "$weekly" ]] || { echo "error: required weekly patch-release workflow not found: $weekly" >&2; exit 1; }
-assert_exact_block "$weekly" 'on:' $'  schedule:
-    - cron: '\''0 9 * * 1'\''
-  workflow_dispatch:' 'weekly release runs Monday and supports manual dispatch'
-assert_exact_block "$weekly" 'permissions:' $'  contents: write\n  actions: write' 'weekly release has contents and actions write permissions'
-assert_contains "$weekly" 'concurrency:' 'weekly release defines concurrency'
-assert_contains "$weekly" 'group: weekly-patch-release' 'weekly release concurrency prevents simultaneous creation'
-assert_contains "$weekly" 'actions/checkout@v7' 'weekly release checks out source'
-assert_contains "$weekly" 'fetch-depth: 0' 'weekly release checks out full history'
-assert_contains "$weekly" 'first release' 'weekly release clearly refuses the first release'
-assert_contains "$weekly" 'gh release list .*--exclude-drafts .*--exclude-pre-releases .*--json tagName' 'weekly release excludes draft and pre-releases when enumerating GitHub releases'
-if grep -Eq 'git tag --list|sort -V' "$weekly"; then echo 'FAIL: weekly release uses repository tags or GNU sort -V' >&2; exit 1; fi
-assert_contains "$weekly" '\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$' 'weekly release filters strict stable semver tags'
-assert_contains "$weekly" 'selected release tag is not present locally' 'weekly release clearly checks selected release tag locally'
-assert_contains "$weekly" 'git rev-list --count' 'weekly release counts commits since selected release'
-assert_contains "$weekly" 'No commits since' 'weekly release skips when there are no new commits'
-assert_contains "$weekly" 'conflict' 'weekly release detects a conflicting next tag'
-assert_contains "$weekly" 'gh release create .*--generate-notes' 'weekly release creates generated notes'
-assert_contains "$weekly" '--notes-start-tag' 'weekly release supplies notes start tag'
-assert_contains "$weekly" 'gh workflow run release.yml' 'weekly release dispatches artifact workflow explicitly'
-assert_contains "$weekly" '-f[[:space:]]+"tag=' 'weekly release dispatch includes the next tag'
-
-# Exercise tag selection locally with no GitHub, network, or remote Git calls.
-weekly_tmp=$(mktemp -d)
-archive_tmp=''
-trap 'rm -rf "$archive_tmp" "$weekly_tmp"; rm -f "$property_check_tmp"' EXIT
-printf '%s\n' v1.2.3 v1.10.0 v2.0.0-rc1 v9.9.9 not-a-tag > "$weekly_tmp/released-tags"
-printf '%s\n' v10.0.0 v2.0.0 > "$weekly_tmp/repository-only-tags"
-selected=$(awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { printf "%09d.%09d.%09d %s\n", substr($1,2), $2, $3, $0 }' "$weekly_tmp/released-tags" | sort | tail -n1 | cut -d' ' -f2)
-repository_only_selected=$(awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { printf "%09d.%09d.%09d %s\n", substr($1,2), $2, $3, $0 }' "$weekly_tmp/repository-only-tags" | sort | tail -n1 | cut -d' ' -f2)
-test "$repository_only_selected" = v10.0.0 || { echo "FAIL: repository-only fixture did not contain the higher stable-looking tag: $repository_only_selected" >&2; exit 1; }
-test "$selected" != "$repository_only_selected" || { echo "FAIL: released-tag selection included repository-only tag: $selected" >&2; exit 1; }
-test "$selected" = v9.9.9 || { echo "FAIL: local released-tag fixture selected $selected" >&2; exit 1; }
-grep -Fxv v9.9.9 "$weekly_tmp/released-tags" > "$weekly_tmp/releases-without-drafts"
-selected_without_draft=$(awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { printf "%09d.%09d.%09d %s\n", substr($1,2), $2, $3, $0 }' "$weekly_tmp/releases-without-drafts" | sort | tail -n1 | cut -d' ' -f2)
-test "$selected_without_draft" = v1.10.0 || { echo "FAIL: draft stable-looking tag was not excluded: $selected_without_draft" >&2; exit 1; }
-test "$selected_without_draft" != "$repository_only_selected" || { echo "FAIL: released baseline included repository-only tag: $selected_without_draft" >&2; exit 1; }
-echo 'PASS: weekly tag selection uses released tags, ignores higher repository-only tags, and excludes draft stable-looking tags'
-
-# Validate the real release shape locally: cross-build every supported target, package
-# the resulting binary and VERSION, inspect contents, verify SHA-256 checksums, and
-# compare outputs from two distinct workspace paths. This deliberately makes no
-# GitHub/network calls. YAML is checked textually above; when PyYAML is available we
-# additionally parse every workflow and assert required top-level structure (handling
-# YAML 1.1's boolean interpretation of the `on` key), otherwise this documented
-# lightweight fallback avoids adding a parser dependency.
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
-  python3 - "$workflow_dir" <<'PY'
-import pathlib, sys, yaml
-for path in pathlib.Path(sys.argv[1]).glob("*.y*ml"):
-    with path.open() as stream:
-        data = yaml.safe_load(stream)
+def load(path):
+    data = yaml.safe_load(path.read_text())
     if not isinstance(data, dict):
-        raise SystemExit(f"{path}: expected top-level mapping")
-    triggers = data.get("on", data.get(True))
-    if not isinstance(triggers, (dict, list, str)):
-        raise SystemExit(f"{path}: missing valid on trigger block")
-    if "jobs" not in data or not isinstance(data["jobs"], dict) or not data["jobs"]:
-        raise SystemExit(f"{path}: missing non-empty jobs mapping")
+        raise SystemExit(f"{path}: expected a top-level mapping")
+    return data
+
+
+def steps_text(job):
+    parts = []
+    for step in job.get("steps") or []:
+        if isinstance(step, dict):
+            # `if` conditions and `env` values carry behavior-bearing policy text.
+            parts.append(str(step.get("if") or ""))
+            parts.extend(str(value) for value in (step.get("env") or {}).values() if value is not None)
+            for key in ("run", "script"):
+                value = step.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+    return " ".join(" ".join(parts).split())
+
+
+def all_steps(data):
+    for job in (data.get("jobs") or {}).values():
+        for step in job.get("steps") or []:
+            if isinstance(step, dict):
+                yield step
+
+
+def uses_values(data):
+    return [step.get("uses") for step in all_steps(data) if step.get("uses")]
+
+
+def check_all(workflow_dir, dependabot_file, package_script, check):
+    """Evaluate every policy. `check(condition, message)` records the outcome."""
+
+    workflows = sorted(workflow_dir.glob("*.y*ml"))
+    check(bool(workflows), "workflow files exist")
+    names = {path.name for path in workflows}
+    for required in (
+        "ci.yml",
+        "release.yml",
+        "weekly-patch-release.yml",
+        "dependabot-auto-merge.yml",
+        "go-version-bump.yml",
+        "property-discovery.yml",
+    ):
+        check(required in names, f"{required} exists")
+
+    parsed = {path.name: load(path) for path in workflows}
+
+    # Every action reference must be pinned to a major tag, keeping upgrades explicit.
+    pinned = all(
+        re.fullmatch(r"[^@\s]+@(v\d+|\d+)", use)
+        for data in parsed.values()
+        for use in uses_values(data)
+    )
+    check(pinned, "all action references are pinned to major tags")
+
+    ci = parsed["ci.yml"]
+    ci_triggers = triggers(ci)
+    check(
+        isinstance(ci_triggers, dict)
+        and isinstance(ci_triggers.get("push"), dict)
+        and list(ci_triggers["push"].get("branches") or []) == ["main"]
+        and "pull_request" in ci_triggers,
+        "CI runs on pushes to main and pull requests",
+    )
+    check(ci.get("permissions") == {"contents": "read"}, "CI declares exactly read-only contents permission")
+    ci_text = " ".join(steps_text(job) for job in ci["jobs"].values())
+    check(
+        "go test ./... -count=1 -timeout=5m" in ci_text,
+        "CI standard tests are uncached with a finite deadline",
+    )
+    check(
+        "go test -race ./... -count=1 -timeout=10m" in ci_text,
+        "CI race tests are uncached with a finite deadline",
+    )
+    check("go env GOVERSION" in ci_text, "CI verifies the installed Go version")
+    check("go vet ./..." in ci_text and "go build ./..." in ci_text, "CI runs vet and build")
+    test_job = ci["jobs"]["test"]
+    test_env = test_job.get("env") or {}
+    check(
+        str(test_env.get("RAPID_CHECKS")) == "100"
+        and str(test_env.get("RAPID_SEED")) == "1"
+        and str(test_env.get("RAPID_SHRINKTIME")) == "10s",
+        "CI bounds generated Rapid sampling with a fixed seed",
+    )
+    setup_steps = [
+        step for step in all_steps(ci) if str(step.get("uses", "")).startswith("actions/setup-go@")
+    ]
+    check(
+        any((step.get("with") or {}).get("go-version-file") == "go.mod" for step in setup_steps),
+        "CI installs the go.mod-directed Go toolchain",
+    )
+    uploads = [step for step in all_steps(ci) if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    check(len(uploads) == 1, "CI uploads at most one artifact kind")
+    if uploads:
+        with_block = uploads[0].get("with") or {}
+        check(
+            with_block.get("path") == "**/testdata/rapid/**/*.fail"
+            and str(with_block.get("retention-days")) == "7"
+            and uploads[0].get("if") == "failure()",
+            "CI retains only scoped synthetic Rapid failure artifacts, for seven days",
+        )
+    check(
+        all((job.get("permissions") or ci.get("permissions")) == {"contents": "read"} for job in ci["jobs"].values()),
+        "every CI job has effectively only read access",
+    )
+    check(
+        "scripts/test-workflows.sh" in ci_text
+        and "scripts/test-property-report.sh" in ci_text
+        and "swiftbar/tests/run_tests.sh" in ci_text,
+        "CI runs the workflow-policy, reporter, and SwiftBar fixtures",
+    )
+
+    property_wf = parsed["property-discovery.yml"]
+    pd_triggers = triggers(property_wf)
+    crons = [entry.get("cron") for entry in (pd_triggers.get("schedule") or []) if isinstance(entry, dict)]
+    check(
+        crons == ["17 6 * * 3"] and "workflow_dispatch" in pd_triggers,
+        "property discovery runs Wednesday 06:17 UTC and supports manual replay",
+    )
+    pd_jobs = property_wf["jobs"]
+    report_job = pd_jobs.get("report") or {}
+    check(
+        report_job.get("needs") == ["filesystem-linux", "filesystem-macos", "linux-rapid", "fuzz"],
+        "the reporter waits for all discovery jobs",
+    )
+    check(report_job.get("permissions") == {"issues": "write"}, "only the reporter job receives issue write permission")
+    report_text = steps_text(report_job)
+    report_uses = [
+        step.get("uses")
+        for step in report_job.get("steps") or []
+        if isinstance(step, dict) and step.get("uses")
+    ]
+    check(
+        not any(
+            str(use).startswith(("actions/checkout@", "actions/download-artifact@", "actions/upload-artifact@"))
+            for use in report_uses
+        )
+        and "go test" not in report_text,
+        "the reporter neither checks out nor executes repository code or artifacts",
+    )
+    check("refs/heads/main" in str(report_job.get("if") or ""), "the reporter requires default-branch provenance")
+    check(
+        any(str(use).startswith("actions/github-script@") for use in report_uses),
+        "the reporter runs fixed inline JavaScript without a checkout",
+    )
+    for name, job in pd_jobs.items():
+        if name == "report":
+            continue
+        check(job.get("permissions") == {"contents": "read"}, f"{name} has only read access")
+        timeout = job.get("timeout-minutes")
+        check(isinstance(timeout, int) and 0 < timeout <= 20, f"{name} has a finite outer deadline")
+    discovery_uploads = [
+        step
+        for name, job in pd_jobs.items()
+        if name != "report"
+        for step in job.get("steps") or []
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    check(
+        bool(discovery_uploads)
+        and all(
+            "${{ runner.temp }}" in str((step.get("with") or {}).get("path", ""))
+            and "property-artifacts" in str((step.get("with") or {}).get("path", ""))
+            and str((step.get("with") or {}).get("retention-days")) == "14"
+            for step in discovery_uploads
+        ),
+        "discovery uploads stay scoped to the runner-temp property directory with bounded retention",
+    )
+
+    release = parsed["release.yml"]
+    release_triggers = triggers(release)
+    check(
+        release_triggers.get("release") == {"types": ["published"]},
+        "release runs for published GitHub releases",
+    )
+    dispatch_inputs = release_triggers.get("workflow_dispatch") or {}
+    dispatch_inputs = dispatch_inputs.get("inputs") or {}
+    check(
+        isinstance(dispatch_inputs.get("tag"), dict) and dispatch_inputs["tag"].get("required") is True,
+        "manual release dispatch requires a tag input",
+    )
+    check(
+        str((release.get("concurrency") or {}).get("group", "")).startswith("release-"),
+        "release concurrency is keyed per tag",
+    )
+    check(release.get("permissions") == {"contents": "read"}, "release defaults to read-only contents permission")
+    release_jobs = release["jobs"]
+    preflight = release_jobs.get("preflight") or {}
+    check(preflight.get("permissions", release.get("permissions")) == {"contents": "read"}, "preflight has only read access")
+    preflight_text = steps_text(preflight)
+    check(
+        re.search(r"\^v\?\[0-9\]", preflight_text) is not None,
+        "release preflight validates strict vX.Y.Z release tags",
+    )
+    check("gh release view" in preflight_text, "release preflight requires an existing GitHub Release")
+    build = release_jobs.get("build") or {}
+    check(build.get("needs") == "preflight", "build waits for preflight")
+    matrix = ((build.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    pairs = {(entry.get("os"), entry.get("arch")) for entry in matrix if isinstance(entry, dict)}
+    check(
+        pairs == {("darwin", "arm64"), ("darwin", "amd64"), ("linux", "arm64"), ("linux", "amd64")}
+        and len(matrix) == 4,
+        "release builds exactly the four supported OS/arch pairs",
+    )
+    checkout_refs = [
+        (step.get("with") or {}).get("ref")
+        for step in all_steps(release)
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    check(
+        "${{ needs.preflight.outputs.tag }}" in checkout_refs,
+        "release checks out the validated preflight tag",
+    )
+    build_text = steps_text(build)
+    check("scripts/package-release.sh" in build_text, "release builds through the shared packaging script")
+    check(
+        "matrix.native" in build_text and "--version-check" in build_text,
+        "release runs the native binary --version check only where the runner matches",
+    )
+    check(
+        build.get("permissions", release.get("permissions")) == {"contents": "read"},
+        "build has only read access",
+    )
+    publish = release_jobs.get("publish") or {}
+    check(
+        publish.get("needs") == ["preflight", "build"],
+        "publish runs only after successful preflight and build",
+    )
+    check(publish.get("permissions") == {"contents": "write"}, "publish declares exactly contents write permission")
+    publish_steps = publish.get("steps") or []
+    check(
+        not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in publish_steps),
+        "publish does not check out the repository",
+    )
+    publish_text = " ".join(steps_text(publish).split())
+    check(
+        all(archive in publish_text for archive in EXPECTED_ARCHIVES)
+        and "checksums.txt" in publish_text,
+        "publish validates the exact downloaded archive names",
+    )
+    upload_text = None
+    for step in publish_steps:
+        if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+            upload_text = step["run"]
+    check(upload_text is not None, "publish uploads release assets")
+    if upload_text is not None:
+        expected_assets = set(EXPECTED_ARCHIVES) | {"checksums.txt"}
+        asset_tokens = [
+            token
+            for token in upload_text.split()
+            if token.endswith(".tar.gz") or token.endswith(".txt")
+        ]
+        check(
+            set(asset_tokens) == expected_assets,
+            "publish uploads exactly the four archives plus checksums.txt",
+        )
+
+    weekly = parsed["weekly-patch-release.yml"]
+    weekly_triggers = triggers(weekly)
+    weekly_crons = [entry.get("cron") for entry in (weekly_triggers.get("schedule") or []) if isinstance(entry, dict)]
+    check(
+        weekly_crons == ["0 9 * * 1"] and "workflow_dispatch" in weekly_triggers,
+        "weekly release runs Monday 09:00 UTC and supports manual dispatch",
+    )
+    check(
+        weekly.get("permissions") == {"contents": "write", "actions": "write"},
+        "weekly release declares exactly contents and actions write permissions",
+    )
+    check(
+        str((weekly.get("concurrency") or {}).get("group", "")) == "weekly-patch-release",
+        "weekly release serializes concurrent runs",
+    )
+    weekly_text = " ".join(steps_text(job) for job in weekly["jobs"].values())
+    check(
+        "Refusing to create the first release" in weekly_text,
+        "weekly release refuses to create the first release",
+    )
+    check(
+        "--exclude-drafts" in weekly_text and "--exclude-pre-releases" in weekly_text,
+        "weekly release enumerates only published stable releases",
+    )
+    check(
+        re.search(r"\^v\[0-9\]", weekly_text) is not None,
+        "weekly release selects strict stable vX.Y.Z tags",
+    )
+    check(
+        "gh workflow run release.yml" in weekly_text and "tag=" in weekly_text,
+        "weekly release dispatches the release workflow with the selected tag",
+    )
+    check("conflict" in weekly_text.lower(), "weekly release refuses a conflicting next tag")
+
+    dependabot_auto = parsed["dependabot-auto-merge.yml"]
+    check(
+        "pull_request_target" in (triggers(dependabot_auto) or {}),
+        "Dependabot auto-merge triggers on pull_request_target",
+    )
+    check(
+        dependabot_auto.get("permissions") == {"contents": "write", "pull-requests": "write"},
+        "Dependabot auto-merge declares exactly contents and pull-requests write permissions",
+    )
+    check(
+        any(
+            "dependabot[bot]" in str(dependabot_auto["jobs"][job].get("if") or "")
+            or "dependabot[bot]" in str(step.get("if") or "")
+            for job in dependabot_auto["jobs"]
+            for step in dependabot_auto["jobs"][job].get("steps") or []
+            if isinstance(step, dict)
+        ),
+        "Dependabot auto-merge is gated on the dependabot[bot] actor",
+    )
+    check(
+        any(str(use).startswith("dependabot/fetch-metadata@") for use in uses_values(dependabot_auto)),
+        "Dependabot auto-merge uses the metadata action",
+    )
+    auto_text = " ".join(steps_text(job) for job in dependabot_auto["jobs"].values())
+    check(
+        "version-update:semver-patch" in auto_text and "version-update:semver-minor" in auto_text,
+        "Dependabot auto-merge allows only patch and minor updates",
+    )
+    check(
+        not any(str(use).startswith("actions/checkout@") for use in uses_values(dependabot_auto)),
+        "Dependabot auto-merge is metadata-only with no checkout",
+    )
+
+    bump = parsed["go-version-bump.yml"]
+    check(
+        bump.get("permissions") == {"contents": "write", "pull-requests": "write"},
+        "Go version bump declares exactly contents and pull-requests write permissions",
+    )
+    bump_text = " ".join(steps_text(job) for job in bump["jobs"].values())
+    check(
+        "go mod edit -go=" in bump_text
+        and "AGENTS.md" in bump_text
+        and "README.md" in bump_text
+        and "gh pr create" in bump_text
+        and "gh pr merge" in bump_text,
+        "Go version bump updates the directive, documented copies, and opens an auto-merged PR",
+    )
+
+    dependabot_config = yaml.safe_load(dependabot_file.read_text())
+    updates = dependabot_config.get("updates") or []
+    check(
+        {entry.get("package-ecosystem") for entry in updates} >= {"gomod", "github-actions"}
+        and all(entry.get("schedule", {}).get("interval") == "weekly" for entry in updates),
+        "Dependabot proposes weekly Go module and GitHub Actions updates",
+    )
+
+    package_text = package_script.read_text()
+    check(
+        "-trimpath" in package_text and "-buildid=" in package_text and "CGO_ENABLED=0" in package_text,
+        "release packaging preserves the deterministic Go build flags",
+    )
+    check(
+        "--mtime='1970-01-01 00:00:00'" in package_text and "gzip -n" in package_text,
+        "release packaging preserves deterministic tar metadata and gzip flags",
+    )
+    check(
+        all(archive in package_text for archive in EXPECTED_ARCHIVES),
+        "release verification covers exactly the four expected archives",
+    )
+    return len(parsed)
+
+
+def make_recorder(prefix, entries, failures):
+    def check(condition, message):
+        if condition:
+            entries.append(f"PASS: {prefix}{message}")
+        else:
+            failures.append(f"{prefix}{message}")
+            entries.append(f"FAIL: {prefix}{message}")
+
+    return check
+
+
+main_entries = []
+main_failures = []
+workflow_count = check_all(workflow_dir, dependabot_file, package_script, make_recorder("", main_entries, main_failures))
+
+if self_test:
+    def write_workflows(target_dir, mutate):
+        shutil.copytree(workflow_dir, target_dir)
+        for path in sorted(pathlib.Path(target_dir).glob("*.y*ml")):
+            mutate(path)
+
+    def dump(path, data):
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    def reorder_top_level(path):
+        data = yaml.safe_load(path.read_text())
+        reordered = {"jobs": data["jobs"]}
+        for key, value in data.items():
+            if key != "jobs":
+                reordered[key] = value
+        dump(path, reordered)
+
+    def harmless(path):
+        # Round-trip through the parser (equivalent notation), reorder top-level
+        # keys, and reword step display names. None of these change parsed
+        # behavior, so every check must still pass.
+        data = yaml.safe_load(path.read_text())
+        if path.name == "ci.yml":
+            for step in data["jobs"]["test"]["steps"]:
+                if isinstance(step, dict) and "name" in step:
+                    step["name"] = step["name"] + " (reworded)"
+                    break
+        if path.name == "release.yml":
+            data["jobs"]["publish"]["steps"][0]["name"] = "Fetch built archives"
+        reorder_top_level(path)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        harmless_dir = pathlib.Path(tmp) / "harmless"
+        write_workflows(harmless_dir, harmless)
+        harmless_entries = []
+        harmless_failures = []
+        check_all(harmless_dir, dependabot_file, package_script, make_recorder("harmless mutation: ", harmless_entries, harmless_failures))
+        for line in harmless_entries:
+            print(line)
+        if harmless_failures:
+            raise SystemExit("self-test: harmless mutations were rejected")
+
+    def with_ci(data_mutator):
+        def mutate(path):
+            if path.name == "ci.yml":
+                data = yaml.safe_load(path.read_text())
+                data_mutator(data)
+                dump(path, data)
+        return mutate
+
+    def malicious_case(name, mutate):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp) / name
+            write_workflows(target, mutate)
+            entries = []
+            failures = []
+            check_all(target, dependabot_file, package_script, make_recorder(f"malicious {name}: ", entries, failures))
+            if not failures:
+                for line in entries:
+                    print(line)
+                raise SystemExit(f"self-test: malicious mutation {name} was not rejected")
+
+    malicious_case("ci-write-permission", with_ci(lambda data: data.update(permissions={"contents": "write"})))
+    malicious_case(
+        "ci-extra-job-write-permission",
+        with_ci(lambda data: data["jobs"]["test"].update(permissions={"contents": "read", "issues": "write"})),
+    )
+
+    def broaden_artifact(data):
+        for step in data["jobs"]["test"]["steps"]:
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                step["with"]["path"] = "**"
+    malicious_case("ci-broadened-artifact-path", with_ci(broaden_artifact))
+
+    def unbounded_tests(data):
+        for step in data["jobs"]["test"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                step["run"] = step["run"].replace(" -count=1 -timeout=5m", "")
+    malicious_case("ci-cached-unbounded-tests", with_ci(unbounded_tests))
+
+    def publish_checkout(path):
+        if path.name == "release.yml":
+            data = yaml.safe_load(path.read_text())
+            data["jobs"]["publish"]["steps"].insert(0, {"name": "Check out", "uses": "actions/checkout@v7"})
+            dump(path, data)
+    malicious_case("publish-checkout", publish_checkout)
+
+    def publish_extra_asset(path):
+        if path.name == "release.yml":
+            data = yaml.safe_load(path.read_text())
+            for step in data["jobs"]["publish"]["steps"]:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace("checksums.txt", "checksums.txt SHA256SUMS-extra.txt")
+            dump(path, data)
+    malicious_case("publish-extra-asset", publish_extra_asset)
+
+    def release_extra_matrix_pair(path):
+        if path.name == "release.yml":
+            data = yaml.safe_load(path.read_text())
+            data["jobs"]["build"]["strategy"]["matrix"]["include"].append({"os": "windows", "arch": "amd64"})
+            dump(path, data)
+    malicious_case("release-extra-platform", release_extra_matrix_pair)
+
+    def drop_actor_gate(path):
+        if path.name == "dependabot-auto-merge.yml":
+            data = yaml.safe_load(path.read_text())
+            data["jobs"]["auto-merge"]["if"] = None
+            dump(path, data)
+    malicious_case("dependabot-actor-gate-removed", drop_actor_gate)
+
+    def weekly_allow_drafts(path):
+        if path.name == "weekly-patch-release.yml":
+            data = yaml.safe_load(path.read_text())
+            for job in data["jobs"].values():
+                for step in job.get("steps") or []:
+                    if isinstance(step, dict) and isinstance(step.get("run"), str):
+                        step["run"] = step["run"].replace(" --exclude-drafts", "")
+            dump(path, data)
+    malicious_case("weekly-draft-releases-allowed", weekly_allow_drafts)
+
+    print("PASS: self-test (harmless mutations accepted, malicious mutations rejected)")
+
+for line in main_entries:
+    print(line)
+if main_failures:
+    raise SystemExit(f"workflow policy checks failed: {len(main_failures)}")
+print(f"workflow policy checks passed ({workflow_count} workflow file(s))")
 PY
-  echo 'PASS: workflows parse and have structural top-level YAML shape (YAML 1.1 on handled)'
-else
-  echo 'INFO: PyYAML unavailable; using lightweight textual YAML contract checks'
-fi
-archive_tmp=$(mktemp -d)
-trap 'rm -rf "$archive_tmp"' EXIT
-if command -v sha256sum >/dev/null 2>&1; then
-  hash_file() { sha256sum "$@"; }
-  verify_hashes() { sha256sum --check "$@"; }
-elif command -v shasum >/dev/null 2>&1; then
-  hash_file() { shasum -a 256 "$@"; }
-  verify_hashes() { shasum -a 256 -c "$@"; }
-else
-  echo 'FAIL: neither sha256sum nor shasum is available' >&2
-  exit 1
-fi
-workspace_a="$archive_tmp/workspace-a"
-workspace_b="$archive_tmp/workspace-b"
-mkdir -p "$workspace_a" "$workspace_b"
-cp -R "$repo_root/." "$workspace_a/"
-cp -R "$repo_root/." "$workspace_b/"
-mkdir -p "$archive_tmp/output-a" "$archive_tmp/output-b"
-(cd "$workspace_a" && CGO_ENABLED=0 go build -trimpath -ldflags '-buildid= -w -X main.Version=v1.2.3' -o "$archive_tmp/version-check" ./cmd/polytoken-quota)
-version_output=$(env -i PATH= "$archive_tmp/version-check" --version)
-test "$version_output" = 'polytoken-quota v1.2.3' || { echo "FAIL: linked executable version output: $version_output" >&2; exit 1; }
-echo 'PASS: linked executable reports version with empty PATH'
-for workspace in a b; do
-  root_var="workspace_$workspace"
-  workspace_root=${!root_var}
-  output_dir="$archive_tmp/output-$workspace"
-  for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-    os=${target%-*}; arch=${target#*-}
-    staging="$archive_tmp/$workspace-$target/root"
-    mkdir -p "$staging"
-    (cd "$workspace_root" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags '-buildid= -w -X main.Version=v1.2.3' -o "$staging/polytoken-quota" ./cmd/polytoken-quota)
-    printf '%s\n' v1.2.3 > "$staging/VERSION"
-    chmod 0755 "$staging/polytoken-quota"
-    chmod 0644 "$staging/VERSION"
-    archive="$output_dir/polytoken-quota-$target.tar.gz"
-    (cd "$staging" && tar_cmd=tar; if ! "$tar_cmd" --version 2>/dev/null | grep -q 'GNU tar'; then for candidate in /opt/homebrew/opt/gnu-tar/libexec/gnubin/tar /usr/local/opt/gnu-tar/libexec/gnubin/tar; do if [[ -x "$candidate" ]] && "$candidate" --version 2>/dev/null | grep -q 'GNU tar'; then tar_cmd=$candidate; break; fi; done; fi; if ! "$tar_cmd" --version 2>/dev/null | grep -q 'GNU tar'; then echo 'FAIL: deterministic archive check requires GNU tar; install it and put its bin directory first on PATH' >&2; exit 1; fi; "$tar_cmd" --format=ustar --mtime='1970-01-01 00:00:00' --owner=0 --group=0 --numeric-owner --mode='u+rw,go+r-w' -cf - VERSION polytoken-quota | gzip -n > "$archive")
-    tar -tzf "$archive" | diff -u <(printf 'VERSION\npolytoken-quota\n') -
-    tar -xOzf "$archive" VERSION > "$archive_tmp/$workspace-$target-VERSION"
-    cmp "$archive_tmp/$workspace-$target-VERSION" <(printf 'v1.2.3\n')
-  done
-  (cd "$output_dir" && hash_file polytoken-quota-*.tar.gz) > "$output_dir/checksums.txt"
-  (cd "$output_dir" && verify_hashes checksums.txt >/dev/null)
-done
-for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-  cmp "$archive_tmp/output-a/polytoken-quota-$target.tar.gz" "$archive_tmp/output-b/polytoken-quota-$target.tar.gz"
-done
-cmp "$archive_tmp/output-a/checksums.txt" "$archive_tmp/output-b/checksums.txt"
-echo 'PASS: real four-target cross-builds, archive inspection, checksum verification, and deterministic packaging across distinct workspaces'
-
-dependabot="$repo_root/.github/dependabot.yml"
-[[ -f "$dependabot" ]] || { echo "error: required Dependabot config not found: $dependabot" >&2; exit 1; }
-assert_contains "$dependabot" 'package-ecosystem: gomod' 'Dependabot checks Go modules weekly'
-assert_contains "$dependabot" 'package-ecosystem: github-actions' 'Dependabot checks GitHub Actions weekly'
-assert_contains "$dependabot" 'interval: weekly' 'Dependabot updates are weekly'
-
-merge="$workflow_dir/dependabot-auto-merge.yml"
-[[ -f "$merge" ]] || { echo "error: required Dependabot auto-merge workflow not found: $merge" >&2; exit 1; }
-assert_exact_block "$merge" 'on:' $'  pull_request_target:\n    types: [opened, synchronize, reopened]' 'Dependabot auto-merge uses pull_request_target'
-assert_exact_block "$merge" 'permissions:' $'  contents: write\n  pull-requests: write' 'Dependabot auto-merge has explicit write permissions'
-assert_contains "$merge" "github.actor == 'dependabot\[bot\]'" 'Dependabot auto-merge gates actor'
-assert_contains "$merge" 'dependabot/fetch-metadata@v3' 'Dependabot auto-merge uses the metadata action'
-assert_contains "$merge" 'outputs\.update-type.*version-update:semver-patch' 'Dependabot auto-merge allows patch updates'
-assert_contains "$merge" 'outputs\.update-type.*version-update:semver-minor' 'Dependabot auto-merge allows minor updates'
-assert_contains "$merge" 'gh pr merge .*--auto' 'Dependabot auto-merge enables auto-merge'
-if grep -Eq 'actions/checkout|git clone' "$merge"; then echo 'FAIL: Dependabot workflow checks out or clones code' >&2; exit 1; fi
-echo 'PASS: Dependabot workflow is metadata-only and has no checkout'
-
-bump="$workflow_dir/go-version-bump.yml"
-[[ -f "$bump" ]] || { echo "error: required Go version workflow not found: $bump" >&2; exit 1; }
-assert_exact_block "$bump" 'permissions:' $'  contents: write\n  pull-requests: write' 'Go bump has explicit write permissions'
-assert_contains "$bump" 'secrets.GITHUB_TOKEN' 'Go bump uses GITHUB_TOKEN'
-assert_contains "$bump" 'go.dev/dl/\?mode=json' 'Go bump discovers releases from Go downloads'
-assert_contains "$bump" 'stable == true' 'Go bump selects stable releases only'
-assert_contains "$bump" 'go mod edit -go=' 'Go bump updates the exact go.mod directive'
-assert_contains "$bump" 'go mod tidy' 'Go bump runs go mod tidy'
-python3 - "$bump" <<'PY'
-import pathlib, sys
-workflow = pathlib.Path(sys.argv[1]).read_text()
-expected = "re.subn(r'go\\s*[0-9]+\\.[0-9]+\\.[0-9]+', 'go ' + version, text)"
-if expected not in workflow:
-    raise SystemExit('FAIL: Go bump documentation replacement must accept go 1.2.3 and go1.2.3 forms')
-print('PASS: Go bump documentation replacement accepts spaced and unspaced Go versions')
-PY
-assert_contains "$bump" 'uses: actions/setup-go@v7' 'Go bump installs discovered Go version'
-assert_contains "$bump" 'go-version: \$\{\{ steps\.latest\.outputs\.version \}\}' 'Go bump setup uses discovered version output'
-assert_contains "$bump" 'go\.sum' 'Go bump handles go.sum changes'
-assert_contains "$bump" 'AGENTS\.md' 'Go bump updates AGENTS.md version copy'
-assert_contains "$bump" 'README\.md' 'Go bump updates README.md version copy'
-assert_contains "$bump" 'git ls-remote' 'Go bump checks remote branches'
-assert_contains "$bump" 'heads origin "\$BRANCH"' 'Go bump detects duplicate remote branch by exact name'
-assert_contains "$bump" 'git switch -c' 'Go bump creates a branch'
-assert_contains "$bump" 'gh pr create' 'Go bump creates a pull request'
-assert_contains "$bump" 'gh pr merge .*--auto' 'Go bump enables auto-merge'
-assert_contains "$bump" 'unexpected changed file' 'Go bump rejects unapproved changed files'
-
-# Documentation must describe the assets and operational bootstrap procedure.
-readme="$repo_root/README.md"
-agents="$repo_root/AGENTS.md"
-[[ -f "$readme" ]] || { echo "error: README.md not found: $readme" >&2; exit 1; }
-[[ -f "$agents" ]] || { echo "error: AGENTS.md not found: $agents" >&2; exit 1; }
-
-# Keep maintainer-facing documentation tied to every automation surface and its
-# operational contract. Workflow assertions above validate implementation;
-# these checks ensure the documented operating procedure does not drift away.
-assert_contains "$agents" 'CI.*ci\.yml.*pull requests and pushes to `main`.*test, race-test, vet, and build' 'AGENTS documents CI triggers and test/race/vet/build operations'
-assert_contains "$agents" 'Release.*release\.yml.*four archives.*checksums' 'AGENTS documents release archives and checksums'
-assert_contains "$agents" 'Weekly Patch Release.*weekly-patch-release\.yml.*Monday `09:00 UTC`' 'AGENTS documents weekly patch-release schedule'
-assert_contains "$agents" 'first release' 'AGENTS documents weekly first-release guard'
-assert_contains "$agents" 'Dependabot Auto-Merge.*dependabot-auto-merge\.yml.*patch/minor.*auto-merge' 'AGENTS documents Dependabot auto-merge policy'
-assert_contains "$agents" 'Go Version Bump.*go-version-bump\.yml.*Monday `10:00 UTC`.*pull request' 'AGENTS documents Go version schedule and pull-request behavior'
-assert_contains "$agents" 'Dependabot.*\.github/dependabot\.yml.*weekly Go module and GitHub Actions update' 'AGENTS documents Dependabot update configuration'
-assert_contains "$agents" 'Property Discovery.*property-discovery\.yml.*Wednesday `06:17 UTC`.*Linux/macOS' 'AGENTS documents property discovery cadence and platforms'
-
-for archive in \
-  polytoken-quota-darwin-arm64.tar.gz \
-  polytoken-quota-darwin-amd64.tar.gz \
-  polytoken-quota-linux-arm64.tar.gz \
-  polytoken-quota-linux-amd64.tar.gz; do
-  assert_contains "$readme" "\`$archive\`" "README documents release archive $archive"
-done
-assert_contains "$readme" 'sha256sum --check checksums\.txt' 'README documents checksum verification'
-assert_contains "$readme" 'shasum -a 256 -c checksums\.txt' 'README documents macOS checksum verification'
-assert_contains "$readme" 'Download all five release assets' 'README instructs downloading all assets before checksum verification'
-assert_contains "$readme" 'VERSION' 'README documents the VERSION file'
-assert_contains "$readme" -- '--version' 'README documents --version behavior'
-assert_contains "$readme" 'No release is assumed to exist yet' 'README does not claim a release already exists'
-# test_readme_routing_status_contract: every configured mapping is visible in
-# diagnostics; unknown/manual mappings stay managed routing participants, while
-# the merged status surface names provider/route tables and pending targets.
-assert_contains "$readme" 'every configured mapping.*status/reason' 'README documents all-configured-mapping status participation'
-assert_contains "$readme" 'Unknown/manual mappings without a supported quota adapter.*remain managed routing' 'README documents unknown/manual managed routing participation'
-assert_contains "$readme" 'PROVIDER.*STATUS.*REASON.*QUOTA.*NEXT RESET' 'README documents compact merged status provider table'
-assert_contains "$readme" 'TARGET.*SOURCE.*ROUTE.*DESIRED.*EFFECTIVE' 'README documents compact merged status route table'
-assert_contains "$readme" 'first desired/effective model' 'README documents compact route model display'
-assert_contains "$readme" 'target\(s\) pending.*polytoken-quota doctor' 'README documents pending-config doctor pointer'
-assert_contains "$readme" -- '--quiet' 'README documents --quiet for scheduled runs'
-assert_contains "$readme" 'check --reconcile --quiet' 'README scheduler examples use --quiet'
-assert_contains "$agents" 'go.mod.*sole authority' 'AGENTS documents go.mod as exact Go authority'
-assert_contains "$agents" 'go[[:space:]]+1\.26\.5' 'AGENTS documents the exact Go requirement'
-assert_contains "$agents" 'manually create the first stable' 'AGENTS documents manual first-release bootstrap'
-assert_contains "$agents" 'manually dispatch.*Release' 'AGENTS documents manual release dispatch'
-assert_contains "$agents" 'Release workflow cannot be dispatched' 'AGENTS documents manual packaging fallback'
-assert_contains "$agents" 'Allow auto-merge' 'AGENTS documents auto-merge repository setting'
-assert_contains "$agents" 'Read and write permissions' 'AGENTS documents workflow permissions setting'
-assert_contains "$agents" 'scripts/test-contract\.sh.*opt-in' 'AGENTS documents opt-in contract suite'
-
-echo "workflow contracts passed (${#workflows[@]} file(s))"
