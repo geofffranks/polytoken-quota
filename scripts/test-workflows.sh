@@ -37,7 +37,6 @@ fi
 python3 - "$repo_root" "$self_test" <<'PY'
 import pathlib
 import re
-import shlex
 import shutil
 import sys
 import tempfile
@@ -144,85 +143,194 @@ def run_steps(node):
     ]
 
 
-def normalized_command_lines(run):
-    """Logical shell lines: continuations joined, then tabs and runs of spaces
-    collapsed to single spaces. Newline stays a command boundary, so command
-    recognition is insensitive to how a command is spaced or wrapped.
+OPERATOR_CHARACTERS = "|&;<>()"
+REDIRECT_CHARACTERS = "<>&|("
+
+
+def lex_run(run):
+    """Lex a run block into logical lines of (value, kind) token pairs.
+
+    A conservative bash model, sufficient for the approved simple command
+    forms; the checks reject anything this lexer cannot prove (fail closed):
+
+    - a backslash-newline pair is removed exactly, with no space inserted,
+      so a continuation inside a word joins it (bash makes `re<newline>lease`
+      one word), and between words or inside double quotes it simply vanishes;
+    - '...' quotes literally, "..." quotes with backslash escapes, and an
+      unquoted backslash escapes the next character into the word as data;
+    - an unquoted # at the start of a word begins a comment that ends at the
+      physical newline, so a comment line's trailing backslash is comment
+      text and cannot absorb the next executable line;
+    - unquoted operators are maximal runs of operator characters, with an
+      immediately preceding digit run folded in for fd-prefixed redirect
+      forms (2>, 2>>); every other character is word data;
+    - the kind records whether a token is a data word or a real unquoted
+      operator, so quoted operator characters stay data and only unquoted
+      operators can ever cut a command span.
     """
-    joined = run.replace("\\\n", " ")
     lines = []
-    for line in joined.split("\n"):
-        collapsed = " ".join(line.split())
-        if collapsed and not collapsed.startswith("#"):
-            lines.append(collapsed)
+    line = []
+    word = []
+    in_word = False
+    i = 0
+    length = len(run)
+
+    def finish_word():
+        nonlocal in_word, word
+        if in_word:
+            line.append(("".join(word), "word"))
+        in_word = False
+        word = []
+
+    def finish_line():
+        nonlocal line
+        finish_word()
+        if line:
+            lines.append(line)
+        line = []
+
+    while i < length:
+        char = run[i]
+        if char == "\\" and i + 1 < length and run[i + 1] == "\n":
+            i += 2  # backslash-newline pair removed exactly, no space inserted
+            continue
+        if char == "\n":
+            finish_line()
+            i += 1
+            continue
+        if char in " \t":
+            finish_word()
+            i += 1
+            continue
+        if char == "#" and not in_word:
+            while i < length and run[i] != "\n":
+                i += 1  # a comment ends at the physical newline
+            continue
+        if char in OPERATOR_CHARACTERS:
+            finish_word()
+            start = i
+            while i < length and run[i] in OPERATOR_CHARACTERS:
+                i += 1
+            line.append((run[start:i], "operator"))
+            continue
+        if char.isdigit() and not in_word:
+            start = i
+            while i < length and run[i].isdigit():
+                i += 1
+            if i < length and run[i] in "<>":
+                # the digit run directly before redirect characters is an fd
+                while i < length and run[i] in OPERATOR_CHARACTERS:
+                    i += 1
+                line.append((run[start:i], "operator"))
+            else:
+                word.extend(run[start:i])
+                in_word = True
+            continue
+        if char == "'":
+            in_word = True
+            i += 1
+            while i < length and run[i] != "'":
+                word.append(run[i])
+                i += 1
+            if i >= length:
+                raise ValueError("unterminated single quote")
+            i += 1
+            continue
+        if char == '"':
+            in_word = True
+            i += 1
+            closed = False
+            while i < length:
+                inner = run[i]
+                if inner == "\\" and i + 1 < length and run[i + 1] == "\n":
+                    i += 2
+                    continue
+                if inner == "\\" and i + 1 < length and run[i + 1] in '"\\$`':
+                    word.append(run[i + 1])
+                    i += 2
+                    continue
+                if inner == '"':
+                    closed = True
+                    i += 1
+                    break
+                word.append(inner)
+                i += 1
+            if not closed:
+                raise ValueError("unterminated double quote")
+            continue
+        if char == "\\":
+            if i + 1 >= length:
+                raise ValueError("trailing backslash")
+            word.append(run[i + 1])  # escaped character is literal word data
+            in_word = True
+            i += 2
+            continue
+        word.append(char)
+        in_word = True
+        i += 1
+    finish_line()
     return lines
 
 
-def shell_tokens(line):
-    """shlex tokens with inline comments removed and unquoted shell operators
-    split into their own tokens, so operators attached to words are recognized
-    while quoted operator characters stay data. Raises ValueError on bad quoting."""
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = "#"
-    return list(lexer)
+def is_redirect_operator(value):
+    """True for an operator token that performs a redirection, of any spelling:
+    optional fd digits, then a nonempty run of redirect operator characters
+    containing < or >. A kind test, not a value list."""
+    body = value.lstrip("0123456789")
+    if not body or not all(char in REDIRECT_CHARACTERS for char in body):
+        return False
+    return "<" in body or ">" in body
 
 
-OPERATOR_CHARS = "|();<>&"
-REDIRECT_OPERATORS = {"<", "<>", ">", ">>", ">&"}
-
-
-def is_shell_operator(token):
-    """True for an unquoted token made entirely of shell operator characters."""
-    return bool(token) and all(char in OPERATOR_CHARS for char in token)
-
-
-def first_command_span(tokens):
-    """Tokens up to the first shell boundary (pipeline, list, or operator)."""
+def simple_command_span(line, start):
+    """Tokens of the simple command beginning at `start`: up to the first
+    unquoted operator that is not itself a redirection. Redirect operators
+    and everything after them stay inside the span, where the checks can
+    see what they would otherwise let hide."""
     span = []
-    for token in tokens:
-        if is_shell_operator(token):
+    for token in line[start:]:
+        value, kind = token
+        if kind == "operator" and not is_redirect_operator(value):
             break
         span.append(token)
     return span
 
 
 def command_occurrences(node, command):
-    """Occurrences of the command word sequence across all normalized run blocks.
+    """Every occurrence of the command word sequence across all run blocks.
 
-    Counting runs over the whitespace-normalized text, so spacing or
-    continuation wrapping cannot hide an occurrence. Substring counting
-    over-approximates (e.g. inside substitutions or quotes), which the
-    exactly-once checks then reject because the extra occurrence cannot be
-    classified — failing closed instead of ignoring it.
+    Counting and classification share this one token stream: an occurrence
+    is a consecutive run of word tokens spelling the command (quoting is
+    transparent in the dequoted value), wherever it appears. Each occurrence
+    is returned as the token span of its simple command — the words after
+    the command name, up to the first non-redirect operator — so the
+    exactly-once checks can require the sole occurrence to classify into the
+    supported form. A run block the lexer cannot parse contributes one
+    unclassifiable occurrence when its raw text could still name the
+    command, failing closed.
     """
-    phrase = " ".join(command.split())
-    total = 0
+    words = command.split()
+    occurrences = []
     for step in run_steps(node):
-        for line in normalized_command_lines(step["run"]):
-            total += line.count(phrase)
-    return total
-
-
-def command_invocations(node, command):
-    """Classified literal invocations of `command` under a job or workflow.
-
-    One entry per occurrence recognized at position zero of a normalized
-    command line. Occurrences in other shapes are still counted by
-    command_occurrences(), so the exactly-once checks comparing the two fail
-    closed instead of ignoring them.
-    """
-    prefix = command.split()
-    invocations = []
-    for step in run_steps(node):
-        for line in normalized_command_lines(step["run"]):
-            try:
-                tokens = shell_tokens(line)
-            except ValueError:
-                continue
-            if tokens[: len(prefix)] == prefix:
-                invocations.append(tokens)
-    return invocations
+        try:
+            lines = lex_run(step["run"])
+        except ValueError:
+            pattern = r"\s+".join(re.escape(word) for word in words)
+            if re.search(pattern, step["run"]):
+                occurrences.append(None)
+            continue
+        for line in lines:
+            index = 0
+            while index + len(words) <= len(line):
+                if all(
+                    line[index + offset][0] == words[offset] and line[index + offset][1] == "word"
+                    for offset in range(len(words))
+                ):
+                    occurrences.append(simple_command_span(line, index + len(words)))
+                    index += len(words)
+                else:
+                    index += 1
+    return occurrences
 
 
 def action_ref(step):
@@ -496,28 +604,34 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         and "checksums.txt" in publish_text,
         "publish validates the exact downloaded archive names",
     )
-    # Each literal gh release upload invocation must list exactly the five
-    # expected assets as its remaining operands once the tag and known options
-    # are consumed, so extensionless, path-qualified, or duplicated extras
-    # cannot hide. Every literal occurrence of the command must be classified,
-    # so an upload in a conditional or substitution fails closed.
-    release_upload_invocations = command_invocations(release, "gh release upload")
-    publish_upload_invocations = command_invocations(publish, "gh release upload")
+    # Each literal gh release upload occurrence must be the sole one and must
+    # parse into the approved form: exactly the five expected assets as the
+    # remaining operands once the tag and known options are consumed, so
+    # extensionless, path-qualified, or duplicated extras cannot hide.
+    # Counting and classification share one token stream, so a quoted,
+    # continued, or conditional spelling cannot slip past either half of the
+    # exactly-once comparison.
+    release_upload_occurrences = command_occurrences(release, "gh release upload")
+    publish_upload_occurrences = command_occurrences(publish, "gh release upload")
     check(
-        len(release_upload_invocations) == 1
-        and len(publish_upload_invocations) == 1
-        and command_occurrences(release, "gh release upload") == len(release_upload_invocations),
+        len(release_upload_occurrences) == 1
+        and len(publish_upload_occurrences) == 1
+        and publish_upload_occurrences[0] is not None,
         "only the publish job uploads release assets, as a single parseable invocation",
     )
-    if publish_upload_invocations:
+    if len(publish_upload_occurrences) == 1 and publish_upload_occurrences[0] is not None:
         # The approved upload form contains no redirection, so any redirection
-        # in the invocation — which would otherwise let trailing operands hide
-        # past a span boundary — is rejected outright.
+        # in the simple command — of any spelling, since one would otherwise
+        # let trailing operands hide past a span boundary — is rejected
+        # outright.
         check(
-            not any(token in REDIRECT_OPERATORS for token in publish_upload_invocations[0]),
+            not any(
+                kind == "operator" and is_redirect_operator(value)
+                for value, kind in publish_upload_occurrences[0]
+            ),
             "the publish upload invocation uses no shell redirections",
         )
-        operands = upload_asset_operands(first_command_span(publish_upload_invocations[0])[3:])
+        operands = upload_asset_operands([value for value, kind in publish_upload_occurrences[0]])
         check(
             operands is not None and sorted(operands) == sorted(EXPECTED_ASSETS),
             "the publish upload lists exactly the four archives plus checksums.txt as operands",
@@ -550,27 +664,24 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "Refusing to create the first release" in weekly_text,
         "weekly release refuses to create the first release",
     )
-    # The enumeration command is counted per invocation inside run blocks, so a
-    # second `gh release list` in the same step cannot borrow the first's flags;
-    # every literal occurrence must be classified, so an enumeration in a
-    # conditional or substitution fails closed. Flags are checked only within
-    # the command's own argument span (comments stripped, boundaries cut), and
-    # a disabled exclusion (--exclude-drafts=false) cannot pass.
-    list_invocations = command_invocations(weekly, "gh release list")
+    # The enumeration command is counted and classified from the same token
+    # stream as the upload: exactly one occurrence, and that sole occurrence
+    # must classify into the supported form. Flags are checked only within
+    # the occurrence's own span, and a disabled exclusion
+    # (--exclude-drafts=false) cannot pass.
+    list_occurrences = command_occurrences(weekly, "gh release list")
     check(
-        len(list_invocations) == 1
-        and all(invocation is not None for invocation in list_invocations)
-        and command_occurrences(weekly, "gh release list") == len(list_invocations),
+        len(list_occurrences) == 1 and list_occurrences[0] is not None,
         "weekly release enumerates GitHub releases exactly once",
     )
-    if list_invocations and list_invocations[0] is not None:
-        list_tokens = first_command_span(list_invocations[0])
+    if len(list_occurrences) == 1 and list_occurrences[0] is not None:
+        list_values = [value for value, kind in list_occurrences[0]]
         check(
-            "--exclude-drafts" in list_tokens
-            and "--exclude-pre-releases" in list_tokens
+            "--exclude-drafts" in list_values
+            and "--exclude-pre-releases" in list_values
             and not any(
-                token.startswith("--exclude-drafts=") or token.startswith("--exclude-pre-releases=")
-                for token in list_tokens
+                value.startswith("--exclude-drafts=") or value.startswith("--exclude-pre-releases=")
+                for value in list_values
             ),
             "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
         )
@@ -718,6 +829,15 @@ if self_test:
                     break
         if path.name == "release.yml":
             data["jobs"]["publish"]["steps"][0]["name"] = "Fetch built archives"
+        if path.name == "weekly-patch-release.yml":
+            # Quoting a command word is transparent to bash: the enumeration
+            # must still be counted and classified from the dequoted tokens,
+            # so this spelling alone keeps passing (the old raw-phrase
+            # counting rejected it while classification accepted it).
+            for job in data["jobs"].values():
+                for step in job.get("steps") or []:
+                    if isinstance(step, dict) and isinstance(step.get("run"), str):
+                        step["run"] = step["run"].replace("gh release list", "gh 'release' list")
         data = reorder_top_level_data(data)
         dump(path, data)
 
@@ -733,6 +853,8 @@ if self_test:
             raise SystemExit("self-test: harmless step-title mutations were not actually applied")
         if not harmless_ci.startswith("jobs:") or not harmless_release.startswith("jobs:"):
             raise SystemExit("self-test: harmless top-level key reorder was not actually applied")
+        if "gh 'release' list" not in (harmless_dir / "weekly-patch-release.yml").read_text():
+            raise SystemExit("self-test: harmless quoted-word enumeration mutation was not actually applied")
         harmless_entries = []
         harmless_failures = []
         check_all(harmless_dir, dependabot_file, package_script, make_recorder("harmless mutation: ", harmless_entries, harmless_failures))
@@ -960,6 +1082,51 @@ if self_test:
         "the publish upload invocation uses no shell redirections",
     )
 
+    def publish_quoted_pipe_extra_operand(data):
+        # A quoted pipe is data to bash, not a boundary: the extra operand
+        # after it must stay inside the checked span instead of vanishing
+        # past a false operator cut.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace(
+                    '--repo "$GITHUB_REPOSITORY" --clobber',
+                    '--repo "$GITHUB_REPOSITORY" "|" SHA256SUMS-extra.txt --clobber',
+                )
+    malicious_case(
+        "publish-quoted-pipe-extra-operand",
+        when("release.yml", publish_quoted_pipe_extra_operand),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
+
+    def publish_clobber_hash_note(data):
+        # A # only starts a comment at the start of a word; mid-word it is a
+        # literal character, so this unknown-flag spelling cannot pass as
+        # the approved --clobber.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace("--clobber", "--clobber#note")
+    malicious_case(
+        "publish-clobber-hash-note",
+        when("release.yml", publish_clobber_hash_note),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
+
+    def publish_amp_redirect_trailing_operand(data):
+        # &> redirects stdout and stderr: a redirection of any spelling is
+        # rejected in the upload form, so the trailing operand cannot hide
+        # past an unrecognized operator spelling.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace(
+                    '--repo "$GITHUB_REPOSITORY" --clobber',
+                    '--repo "$GITHUB_REPOSITORY" --clobber &> /dev/null SHA256SUMS-extra.txt',
+                )
+    malicious_case(
+        "publish-amp-redirect-trailing-operand",
+        when("release.yml", publish_amp_redirect_trailing_operand),
+        "the publish upload invocation uses no shell redirections",
+    )
+
     def publish_conditional_upload(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
@@ -989,6 +1156,39 @@ if self_test:
         "only the publish job uploads release assets, as a single parseable invocation",
     )
 
+    def publish_word_continuation_upload(data):
+        # The continuation sits inside the command word itself: bash removes
+        # the backslash-newline pair without inserting anything, so this is a
+        # single `upload` word — and a second upload — that only exact pair
+        # removal can count.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": "gh relea\\\nse upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber\n",
+            }
+        )
+    malicious_case(
+        "publish-word-continuation-upload",
+        when("release.yml", publish_word_continuation_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_comment_backslash_upload(data):
+        # A comment ends at the physical newline, so a comment line's trailing
+        # backslash cannot absorb the next executable line: bash runs it, and
+        # the checker must still count this second upload.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"] + (
+                    "# defer the notes upload \\\n"
+                    "gh release upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber\n"
+                )
+    malicious_case(
+        "publish-comment-backslash-upload",
+        when("release.yml", publish_comment_backslash_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
     def weekly_second_enumeration(data):
         for step in data["jobs"]["release"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
@@ -1012,6 +1212,22 @@ if self_test:
     malicious_case(
         "weekly-spaced-second-enumeration",
         when("weekly-patch-release.yml", weekly_spaced_second_enumeration),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+
+    def weekly_quoted_word_second_enumeration(data):
+        # Counting and classification share one token stream: the quoted word
+        # spelling is still an occurrence at its position, so a mid-line
+        # second enumeration cannot dodge the exactly-once comparison the
+        # way the raw phrase substring counting allowed.
+        for step in data["jobs"]["release"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
+                step["run"] = step["run"] + (
+                    "echo checking && gh 'release' list --repo \"$GITHUB_REPOSITORY\" --limit 1 >/dev/null\n"
+                )
+    malicious_case(
+        "weekly-quoted-word-second-enumeration",
+        when("weekly-patch-release.yml", weekly_quoted_word_second_enumeration),
         "weekly release enumerates GitHub releases exactly once",
     )
 
