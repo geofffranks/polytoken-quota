@@ -154,26 +154,56 @@ def shell_command_lines(run):
     ]
 
 
-def command_invocations(node, command):
-    """Every literal invocation of `command` under a job or workflow, shlex-tokenized.
+def shell_tokens(line):
+    """shlex tokens with inline comments removed; raises ValueError on bad quoting."""
+    return shlex.split(line, comments=True)
 
-    One entry per command occurrence rather than per step, so a second
-    invocation inside the same run block is still counted. A line containing
-    the command that fails shell tokenization is represented as None.
+
+SHELL_BOUNDARY_TOKENS = {"|", "||", "&&", ";", "&", ">", ">>", "<", "|&", "2>", "2>>"}
+
+
+def first_command_span(tokens):
+    """Tokens up to the first shell boundary (pipeline, list, or redirect)."""
+    span = []
+    for token in tokens:
+        if token in SHELL_BOUNDARY_TOKENS:
+            break
+        span.append(token)
+    return span
+
+
+def command_occurrences(node, command):
+    """Total literal occurrences of `command` across every run block, whatever the shape."""
+    return sum(step["run"].count(command) for step in steps_with(node, command))
+
+
+def command_invocations(node, command):
+    """Every classified literal invocation of `command` under a job or workflow.
+
+    One entry per command occurrence the supported parser can classify (the
+    command at position zero of a logical line). Lines that fail shell
+    tokenization are represented as None. The exactly-once checks compare
+    command_occurrences(node, command) against this list, so any occurrence in
+    an unrecognized shape — conditionals, command substitutions, mid-line
+    commands — fails closed instead of being ignored.
     """
     prefix = command.split()
     invocations = []
     for step in steps_with(node, command):
         for line in shell_command_lines(step["run"]):
             try:
-                tokens = shlex.split(line)
+                tokens = shell_tokens(line)
             except ValueError:
-                if command in line:
-                    invocations.append(None)
+                invocations.append(None)
                 continue
             if tokens[: len(prefix)] == prefix:
                 invocations.append(tokens)
     return invocations
+
+
+def action_ref(step):
+    """The owner/repository part of a step's action reference, case-normalized."""
+    return str(step.get("uses", "")).split("@")[0].lower()
 
 
 UPLOAD_OPTIONS_WITH_VALUE = {"--repo"}
@@ -263,13 +293,13 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "CI bounds generated Rapid sampling with a fixed seed",
     )
     setup_steps = [
-        step for step in all_steps(ci) if str(step.get("uses", "")).startswith("actions/setup-go@")
+        step for step in all_steps(ci) if action_ref(step) == "actions/setup-go"
     ]
     check(
         any((step.get("with") or {}).get("go-version-file") == "go.mod" for step in setup_steps),
         "CI installs the go.mod-directed Go toolchain",
     )
-    uploads = [step for step in all_steps(ci) if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    uploads = [step for step in all_steps(ci) if action_ref(step) == "actions/upload-artifact"]
     check(len(uploads) == 1, "CI uploads at most one artifact kind")
     if uploads:
         with_block = uploads[0].get("with") or {}
@@ -313,7 +343,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     report_steps = [step for step in report_job.get("steps") or [] if isinstance(step, dict)]
     check(
         len(report_steps) == 1
-        and str(report_steps[0].get("uses", "")).startswith("actions/github-script@")
+        and action_ref(report_steps[0]) == "actions/github-script"
         and "run" not in report_steps[0],
         "the reporter is a single fixed github-script step without checkout or shell execution",
     )
@@ -338,7 +368,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         for name, job in pd_jobs.items()
         if name != "report"
         for step in job.get("steps") or []
-        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        if isinstance(step, dict) and action_ref(step) == "actions/upload-artifact"
     ]
     check(
         bool(discovery_uploads)
@@ -393,7 +423,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     checkout_refs = [
         (step.get("with") or {}).get("ref")
         for step in all_steps(release)
-        if str(step.get("uses", "")).startswith("actions/checkout@")
+        if action_ref(step) == "actions/checkout"
     ]
     check(
         "${{ needs.preflight.outputs.tag }}" in checkout_refs,
@@ -410,7 +440,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         (name, step)
         for name, job in release_jobs.items()
         for step in job.get("steps") or []
-        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        if isinstance(step, dict) and action_ref(step) == "actions/upload-artifact"
     ]
     check(
         len(artifact_uploads) == 1
@@ -433,7 +463,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         )
     publish_steps = publish.get("steps") or []
     check(
-        not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in publish_steps),
+        not any(action_ref(step) == "actions/checkout" for step in publish_steps),
         "publish does not check out the repository",
     )
     publish_text = " ".join(steps_text(publish).split())
@@ -444,19 +474,22 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     )
     # Each literal gh release upload invocation must list exactly the five
     # expected assets as its remaining operands once the tag and known options
-    # are consumed, so extensionless or path-qualified extras cannot hide.
+    # are consumed, so extensionless, path-qualified, or duplicated extras
+    # cannot hide. Every literal occurrence of the command must be classified,
+    # so an upload in a conditional or substitution fails closed.
     release_upload_invocations = command_invocations(release, "gh release upload")
     publish_upload_invocations = command_invocations(publish, "gh release upload")
     check(
         len(release_upload_invocations) == 1
         and len(publish_upload_invocations) == 1
-        and all(invocation is not None for invocation in release_upload_invocations),
+        and all(invocation is not None for invocation in release_upload_invocations)
+        and command_occurrences(release, "gh release upload") == len(release_upload_invocations),
         "only the publish job uploads release assets, as a single parseable invocation",
     )
     if publish_upload_invocations and publish_upload_invocations[0] is not None:
-        operands = upload_asset_operands(publish_upload_invocations[0][3:])
+        operands = upload_asset_operands(first_command_span(publish_upload_invocations[0])[3:])
         check(
-            operands is not None and set(operands) == EXPECTED_ASSETS,
+            operands is not None and sorted(operands) == sorted(EXPECTED_ASSETS),
             "the publish upload lists exactly the four archives plus checksums.txt as operands",
         )
 
@@ -488,15 +521,20 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "weekly release refuses to create the first release",
     )
     # The enumeration command is counted per invocation inside run blocks, so a
-    # second `gh release list` in the same step cannot borrow the first's flags,
-    # and a disabled exclusion (--exclude-drafts=false) cannot pass.
+    # second `gh release list` in the same step cannot borrow the first's flags;
+    # every literal occurrence must be classified, so an enumeration in a
+    # conditional or substitution fails closed. Flags are checked only within
+    # the command's own argument span (comments stripped, boundaries cut), and
+    # a disabled exclusion (--exclude-drafts=false) cannot pass.
     list_invocations = command_invocations(weekly, "gh release list")
     check(
-        len(list_invocations) == 1 and all(invocation is not None for invocation in list_invocations),
+        len(list_invocations) == 1
+        and all(invocation is not None for invocation in list_invocations)
+        and command_occurrences(weekly, "gh release list") == len(list_invocations),
         "weekly release enumerates GitHub releases exactly once",
     )
     if list_invocations and list_invocations[0] is not None:
-        list_tokens = list_invocations[0]
+        list_tokens = first_command_span(list_invocations[0])
         check(
             "--exclude-drafts" in list_tokens
             and "--exclude-pre-releases" in list_tokens
@@ -541,7 +579,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
             "the privileged merge job is gated on the dependabot[bot] actor with the intended comparison direction",
         )
     check(
-        any(str(use).startswith("dependabot/fetch-metadata@") for use in uses_values(dependabot_auto)),
+        any(action_ref(step) == "dependabot/fetch-metadata" for step in all_steps(dependabot_auto)),
         "Dependabot auto-merge uses the metadata action",
     )
     auto_text = " ".join(steps_text(job) for job in dependabot_auto["jobs"].values())
@@ -550,7 +588,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "Dependabot auto-merge allows only patch and minor updates",
     )
     check(
-        not any(str(use).startswith("actions/checkout@") for use in uses_values(dependabot_auto)),
+        not any(action_ref(step) == "actions/checkout" for step in all_steps(dependabot_auto)),
         "Dependabot auto-merge is metadata-only with no checkout",
     )
 
@@ -689,78 +727,136 @@ if self_test:
                 dump(path, data)
         return mutate
 
-    def malicious_case(name, mutate):
+    cases_run = []
+
+    def malicious_case(name, mutate, expected_message):
+        # Each mutation must be rejected with its intended check message, so a
+        # future checker change cannot silently break fixture isolation.
+        cases_run.append(name)
         with tempfile.TemporaryDirectory() as tmp:
             target = pathlib.Path(tmp) / name
             write_workflows(target, mutate)
             entries = []
             failures = []
             check_all(target, dependabot_file, package_script, make_recorder(f"malicious {name}: ", entries, failures))
-            if not failures:
+            if not any(expected_message in failure for failure in failures):
                 for line in entries:
                     print(line)
-                raise SystemExit(f"self-test: malicious mutation {name} was not rejected")
+                for failure in failures:
+                    print(f"malicious {name}: rejected by: {failure}")
+                raise SystemExit(
+                    f"self-test: malicious mutation {name} was not rejected with its intended check message: {expected_message}"
+                )
 
-    malicious_case("ci-write-permission", with_ci(lambda data: data.update(permissions={"contents": "write"})))
+    malicious_case(
+        "ci-write-permission",
+        with_ci(lambda data: data.update(permissions={"contents": "write"})),
+        "CI declares exactly read-only contents permission",
+    )
     malicious_case(
         "ci-extra-job-write-permission",
         with_ci(lambda data: data["jobs"]["test"].update(permissions={"contents": "read", "issues": "write"})),
+        "every CI job has effectively only read access",
     )
 
     def broaden_artifact(data):
         for step in data["jobs"]["test"]["steps"]:
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
                 step["with"]["path"] = "**"
-    malicious_case("ci-broadened-artifact-path", with_ci(broaden_artifact))
+    malicious_case(
+        "ci-broadened-artifact-path",
+        with_ci(broaden_artifact),
+        "CI retains only scoped synthetic Rapid failure artifacts, for seven days",
+    )
 
     def unbounded_tests(data):
         for step in data["jobs"]["test"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace(" -count=1 -timeout=5m", "")
-    malicious_case("ci-cached-unbounded-tests", with_ci(unbounded_tests))
+    malicious_case(
+        "ci-cached-unbounded-tests",
+        with_ci(unbounded_tests),
+        "CI standard tests are uncached with a finite deadline",
+    )
 
-    malicious_case("publish-checkout", when("release.yml", lambda data: data["jobs"]["publish"]["steps"].insert(0, {"name": "Check out", "uses": "actions/checkout@v7"})))
+    malicious_case(
+        "publish-checkout",
+        when("release.yml", lambda data: data["jobs"]["publish"]["steps"].insert(0, {"name": "Check out", "uses": "actions/checkout@v7"})),
+        "publish does not check out the repository",
+    )
 
     def publish_extra_asset(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace("checksums.txt", "checksums.txt SHA256SUMS-extra.txt")
-    malicious_case("publish-extra-asset", when("release.yml", publish_extra_asset))
+    malicious_case(
+        "publish-extra-asset",
+        when("release.yml", publish_extra_asset),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
 
     def publish_extra_extension_asset(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
                 step["run"] = step["run"].replace("--clobber", "manifest.json --clobber")
-    malicious_case("publish-extra-extension-asset", when("release.yml", publish_extra_extension_asset))
+    malicious_case(
+        "publish-extra-extension-asset",
+        when("release.yml", publish_extra_extension_asset),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
 
     def release_extra_matrix_pair(data):
         data["jobs"]["build"]["strategy"]["matrix"]["include"].append({"os": "windows", "arch": "amd64"})
-    malicious_case("release-extra-platform", when("release.yml", release_extra_matrix_pair))
+    malicious_case(
+        "release-extra-platform",
+        when("release.yml", release_extra_matrix_pair),
+        "release builds exactly the four supported OS/arch pairs",
+    )
 
     def release_sibling_matrix_axis(data):
         data["jobs"]["build"]["strategy"]["matrix"]["os"] = ["windows"]
-    malicious_case("release-sibling-matrix-axis", when("release.yml", release_sibling_matrix_axis))
+    malicious_case(
+        "release-sibling-matrix-axis",
+        when("release.yml", release_sibling_matrix_axis),
+        "the release build matrix is include-only with no sibling expansion axes",
+    )
 
-    malicious_case("release-constant-concurrency", when("release.yml", lambda data: data["concurrency"].update(group="release-all")))
+    malicious_case(
+        "release-constant-concurrency",
+        when("release.yml", lambda data: data["concurrency"].update(group="release-all")),
+        "release concurrency is keyed by the selected tag",
+    )
 
     def release_unanchored_tag(data):
         for step in data["jobs"]["preflight"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace(RELEASE_TAG_PREDICATE, "^v")
-    malicious_case("release-unanchored-tag-predicate", when("release.yml", release_unanchored_tag))
+    malicious_case(
+        "release-unanchored-tag-predicate",
+        when("release.yml", release_unanchored_tag),
+        "release preflight validates the complete anchored vX.Y.Z tag predicate",
+    )
 
     def release_broadened_upload(data):
         for step in data["jobs"]["build"]["steps"]:
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
                 step["with"]["path"] = "."
-    malicious_case("release-broadened-upload-path", when("release.yml", release_broadened_upload))
+    malicious_case(
+        "release-broadened-upload-path",
+        when("release.yml", release_broadened_upload),
+        "the release workflow uploads exactly one artifact: the build step at the exact per-matrix path",
+    )
 
     def reporter_or_conjunction(data):
         data["jobs"]["report"]["if"] = str(data["jobs"]["report"]["if"]).replace(
             "geofffranks/polytoken-quota' && github.ref",
             "geofffranks/polytoken-quota' || github.ref",
         )
-    malicious_case("reporter-or-provenance-conjunction", when("property-discovery.yml", reporter_or_conjunction))
+    malicious_case(
+        "reporter-or-provenance-conjunction",
+        when("property-discovery.yml", reporter_or_conjunction),
+        "the reporter provenance gate is exactly the approved condition, including always() and the && conjunctions",
+    )
 
     def release_fourth_job_write_override(data):
         data["jobs"]["attest"] = {
@@ -768,7 +864,11 @@ if self_test:
             "permissions": {"contents": "write"},
             "steps": [{"name": "Attest", "run": "echo attest"}],
         }
-    malicious_case("release-fourth-job-write-override", when("release.yml", release_fourth_job_write_override))
+    malicious_case(
+        "release-fourth-job-write-override",
+        when("release.yml", release_fourth_job_write_override),
+        "release job attest has effectively only read permissions",
+    )
 
     def release_publish_artifact_upload(data):
         data["jobs"]["publish"]["steps"].append(
@@ -778,60 +878,162 @@ if self_test:
                 "with": {"name": "downloaded-archives", "path": "."},
             }
         )
-    malicious_case("release-second-job-artifact-upload", when("release.yml", release_publish_artifact_upload))
+    malicious_case(
+        "release-second-job-artifact-upload",
+        when("release.yml", release_publish_artifact_upload),
+        "the release workflow uploads exactly one artifact: the build step at the exact per-matrix path",
+    )
 
     def publish_extensionless_extra_operand(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace("checksums.txt \\\n", "checksums.txt LICENSE \\\n")
-    malicious_case("publish-extensionless-extra-operand", when("release.yml", publish_extensionless_extra_operand))
+    malicious_case(
+        "publish-extensionless-extra-operand",
+        when("release.yml", publish_extensionless_extra_operand),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
 
     def publish_path_qualified_extra_operand(data):
         for step in data["jobs"]["publish"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace("checksums.txt \\\n", "checksums.txt dist/manifest.json \\\n")
-    malicious_case("publish-path-qualified-extra-operand", when("release.yml", publish_path_qualified_extra_operand))
+    malicious_case(
+        "publish-path-qualified-extra-operand",
+        when("release.yml", publish_path_qualified_extra_operand),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
+
+    def publish_duplicate_checksums_operand(data):
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                step["run"] = step["run"].replace("checksums.txt \\\n", "checksums.txt checksums.txt \\\n")
+    malicious_case(
+        "publish-duplicate-checksums-operand",
+        when("release.yml", publish_duplicate_checksums_operand),
+        "the publish upload lists exactly the four archives plus checksums.txt as operands",
+    )
+
+    def publish_conditional_upload(data):
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"] + (
+                    'if test -f notes.txt; then gh release upload "$TAG" notes.txt'
+                    ' --repo "$GITHUB_REPOSITORY" --clobber; fi\n'
+                )
+    malicious_case(
+        "publish-conditional-upload",
+        when("release.yml", publish_conditional_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
 
     def weekly_second_enumeration(data):
         for step in data["jobs"]["release"]["steps"]:
             if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
                 step["run"] = step["run"] + "gh release list --repo \"$GITHUB_REPOSITORY\" --limit 1 >/dev/null\n"
-    malicious_case("weekly-same-step-second-enumeration", when("weekly-patch-release.yml", weekly_second_enumeration))
+    malicious_case(
+        "weekly-same-step-second-enumeration",
+        when("weekly-patch-release.yml", weekly_second_enumeration),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+
+    def weekly_unrecognized_enumeration(data):
+        for step in data["jobs"]["release"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release list" in step["run"]:
+                step["run"] = step["run"] + "tags2=$(gh release list --limit 1)\n"
+    malicious_case(
+        "weekly-unrecognized-enumeration",
+        when("weekly-patch-release.yml", weekly_unrecognized_enumeration),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+
+    def weekly_flag_via_inline_comment(data):
+        for job in data["jobs"].values():
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace(
+                        " --exclude-drafts --exclude-pre-releases",
+                        " # --exclude-drafts --exclude-pre-releases",
+                    )
+    malicious_case(
+        "weekly-flag-via-inline-comment",
+        when("weekly-patch-release.yml", weekly_flag_via_inline_comment),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
+
+    def weekly_flag_via_pipeline_command(data):
+        for job in data["jobs"].values():
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace(
+                        " --exclude-drafts --exclude-pre-releases ",
+                        " | grep --exclude-drafts --exclude-pre-releases ",
+                    )
+    malicious_case(
+        "weekly-flag-via-pipeline-command",
+        when("weekly-patch-release.yml", weekly_flag_via_pipeline_command),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
 
     def weekly_forbidden_trigger(data):
         block = data.get(True, data.get("on"))
         block["push"] = {"branches": ["main"]}
-    malicious_case("weekly-forbidden-push-trigger", when("weekly-patch-release.yml", weekly_forbidden_trigger))
+    malicious_case(
+        "weekly-forbidden-push-trigger",
+        when("weekly-patch-release.yml", weekly_forbidden_trigger),
+        "weekly-patch-release.yml has exactly the allowed event triggers",
+    )
 
     def weekly_job_permission_override(data):
         data["jobs"]["release"]["permissions"] = {"contents": "write", "actions": "write", "issues": "write"}
-    malicious_case("weekly-job-permission-override", when("weekly-patch-release.yml", weekly_job_permission_override))
+    malicious_case(
+        "weekly-job-permission-override",
+        when("weekly-patch-release.yml", weekly_job_permission_override),
+        "every weekly release job has effectively only contents and actions write access",
+    )
 
     def weekly_unanchored_filter(data):
         for job in data["jobs"].values():
             for step in job.get("steps") or []:
                 if isinstance(step, dict) and isinstance(step.get("run"), str):
                     step["run"] = step["run"].replace(WEEKLY_TAG_FILTER, r"^v[0-9]+")
-    malicious_case("weekly-unanchored-tag-filter", when("weekly-patch-release.yml", weekly_unanchored_filter))
+    malicious_case(
+        "weekly-unanchored-tag-filter",
+        when("weekly-patch-release.yml", weekly_unanchored_filter),
+        "weekly release selects stable vX.Y.Z tags with the complete anchored filter",
+    )
 
     def weekly_draft_exclusion_disabled(data):
         for job in data["jobs"].values():
             for step in job.get("steps") or []:
                 if isinstance(step, dict) and isinstance(step.get("run"), str):
                     step["run"] = step["run"].replace(" --exclude-drafts", " --exclude-drafts=false")
-    malicious_case("weekly-draft-exclusion-disabled", when("weekly-patch-release.yml", weekly_draft_exclusion_disabled))
+    malicious_case(
+        "weekly-draft-exclusion-disabled",
+        when("weekly-patch-release.yml", weekly_draft_exclusion_disabled),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
 
     def weekly_pre_release_exclusion_disabled(data):
         for job in data["jobs"].values():
             for step in job.get("steps") or []:
                 if isinstance(step, dict) and isinstance(step.get("run"), str):
                     step["run"] = step["run"].replace(" --exclude-pre-releases", " --exclude-pre-releases=false")
-    malicious_case("weekly-pre-release-exclusion-disabled", when("weekly-patch-release.yml", weekly_pre_release_exclusion_disabled))
+    malicious_case(
+        "weekly-pre-release-exclusion-disabled",
+        when("weekly-patch-release.yml", weekly_pre_release_exclusion_disabled),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
 
-    malicious_case("dependabot-actor-gate-removed", when("dependabot-auto-merge.yml", lambda data: data["jobs"]["auto-merge"].update({"if": None})))
+    malicious_case(
+        "dependabot-actor-gate-removed",
+        when("dependabot-auto-merge.yml", lambda data: data["jobs"]["auto-merge"].update({"if": None})),
+        "the privileged merge job is gated on the dependabot[bot] actor with the intended comparison direction",
+    )
     malicious_case(
         "dependabot-inverted-gate",
         when("dependabot-auto-merge.yml", lambda data: data["jobs"]["auto-merge"].update({"if": "github.actor != 'dependabot[bot]'"})),
+        "the privileged merge job is gated on the dependabot[bot] actor with the intended comparison direction",
     )
 
     def dependabot_misplaced_gate(data):
@@ -840,24 +1042,51 @@ if self_test:
         for step in job["steps"]:
             if step.get("id") == "metadata":
                 step["if"] = "github.actor == 'dependabot[bot]'"
-    malicious_case("dependabot-misplaced-gate", when("dependabot-auto-merge.yml", dependabot_misplaced_gate))
+    malicious_case(
+        "dependabot-misplaced-gate",
+        when("dependabot-auto-merge.yml", dependabot_misplaced_gate),
+        "the privileged merge job is gated on the dependabot[bot] actor with the intended comparison direction",
+    )
 
     malicious_case(
         "discovery-broadened-default-permissions",
         when("property-discovery.yml", lambda data: data.update(permissions={"contents": "read", "issues": "write"})),
+        "property discovery defaults to read-only contents permission",
     )
 
     def discovery_broadened_upload(data):
         for step in data["jobs"]["filesystem-linux"]["steps"]:
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
                 step["with"]["path"] = "${{ runner.temp }}/"
-    malicious_case("discovery-broadened-upload-path", when("property-discovery.yml", discovery_broadened_upload))
+    malicious_case(
+        "discovery-broadened-upload-path",
+        when("property-discovery.yml", discovery_broadened_upload),
+        "every discovery upload artifact path is exactly the scoped runner-temp property directory with bounded retention",
+    )
 
     def reporter_extra_run_step(data):
         data["jobs"]["report"]["steps"].append({"name": "Extra shell step", "run": "echo hello"})
-    malicious_case("reporter-extra-run-step", when("property-discovery.yml", reporter_extra_run_step))
+    malicious_case(
+        "reporter-extra-run-step",
+        when("property-discovery.yml", reporter_extra_run_step),
+        "the reporter is a single fixed github-script step without checkout or shell execution",
+    )
 
-    print("PASS: self-test (harmless mutations accepted, malicious mutations rejected)")
+    def release_mixed_case_duplicate_upload(data):
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Extra artifact upload",
+                "uses": "Actions/Upload-Artifact@v7",
+                "with": {"name": "extra", "path": "."},
+            }
+        )
+    malicious_case(
+        "release-mixed-case-duplicate-upload",
+        when("release.yml", release_mixed_case_duplicate_upload),
+        "the release workflow uploads exactly one artifact: the build step at the exact per-matrix path",
+    )
+
+    print(f"PASS: self-test ({len(cases_run)} malicious mutations rejected with their intended check messages, harmless mutations accepted)")
 
 for line in main_entries:
     print(line)
