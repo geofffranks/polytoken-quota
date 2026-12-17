@@ -98,6 +98,9 @@ expect_failure "invalid VERSION entry" \
   "$package_script" archive --staging "$bad_staging" --tag "$tag" --out "$tmp/bad.tar.gz"
 
 # A --version-check for a non-matching platform must fail, never silently skip.
+# The guard output directory exists, so a silently skipped check would build and
+# package successfully here and the case would fail for the right reason.
+mkdir -p "$tmp/guard"
 for target in "${targets[@]}"; do
   os=${target%-*}
   arch=${target#*-}

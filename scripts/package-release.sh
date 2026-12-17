@@ -76,10 +76,12 @@ create_and_inspect_archive() {
   local staging=$1 tag=$2 out=$3
   local tar_cmd
   tar_cmd=$(locate_gnu_tar) || die "deterministic packaging requires GNU tar; install it (e.g. brew install gnu-tar) so its bin directory is usable"
+  # Capture the pipeline inside the staging subshell and redirect from the
+  # caller's directory, so a relative --out never lands inside staging.
   (
     cd "$staging"
-    "$tar_cmd" --format=ustar --mtime='1970-01-01 00:00:00' --owner=0 --group=0 --numeric-owner --mode='u+rw,go+r-w' -cf - VERSION polytoken-quota | gzip -n > "$out"
-  )
+    "$tar_cmd" --format=ustar --mtime='1970-01-01 00:00:00' --owner=0 --group=0 --numeric-owner --mode='u+rw,go+r-w' -cf - VERSION polytoken-quota | gzip -n
+  ) > "$out"
   inspect_archive "$out" "$tag"
 }
 
