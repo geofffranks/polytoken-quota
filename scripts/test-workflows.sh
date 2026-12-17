@@ -340,17 +340,31 @@ def classified_occurrences(line, words):
     it. When the words appear away from the head instead, the form is not
     confidently classifiable (an `echo` diagnostic, or a shell keyword
     such as `then` before the command), so it yields one unclassifiable
-    occurrence (`None`) and fails closed.
+    occurrence (`None`) and fails closed. A word token whose dequoted
+    value contains the whole command phrase is unclassifiable too, and so
+    is a command whose dequoted word stream contains it without matching
+    it as a word sequence: a real command's words are separate tokens,
+    while a phrase nested in a string (`bash -c 'gh release upload ...'`)
+    or a backtick substitution — whose backtick characters corrupt the
+    edge command words — is outside the lexer's model, so both fail
+    closed as `None`, whether they form their own simple command or ride
+    in the arguments of a head-matched one.
     """
+    phrase = " ".join(words)
     found = []
     for argv, redirects in simple_commands(line):
         values = [value for value, kind in argv]
         if values[: len(words)] == words:
-            found.append((values[len(words) :], redirects))
+            if any(phrase in value for value in values[len(words) :]):
+                found.append(None)
+            else:
+                found.append((values[len(words) :], redirects))
         elif any(
             values[start : start + len(words)] == words
             for start in range(1, len(values) - len(words) + 1)
         ):
+            found.append(None)
+        elif phrase in " ".join(values):
             found.append(None)
     return found
 
@@ -1222,6 +1236,40 @@ if self_test:
         "only the publish job uploads release assets, as a single parseable invocation",
     )
 
+    def publish_nested_string_upload(data):
+        # A second upload hidden in a single-quoted bash -c string dequotes
+        # to one word token, so no command-word sequence test can see it:
+        # phrase containment must fail the line closed as an unclassifiable
+        # occurrence instead of leaving the exactly-once count untouched.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": "bash -c 'gh release upload \"$TAG\" notes.txt'\n",
+            }
+        )
+    malicious_case(
+        "publish-nested-string-upload",
+        when("release.yml", publish_nested_string_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_backtick_substitution_upload(data):
+        # A backtick substitution is plain word data to the lexer, so the
+        # phrase's edge words carry backtick characters and no command-word
+        # sequence matches. Containment across the dequoted words must fail
+        # this second upload closed too.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": '`gh release upload "$TAG" notes.txt`\n',
+            }
+        )
+    malicious_case(
+        "publish-backtick-substitution-upload",
+        when("release.yml", publish_backtick_substitution_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
     def publish_leading_redirect_upload(data):
         # A redirection before the executable is part of the upload's simple
         # command: the classified occurrence must still see it, so the
@@ -1384,6 +1432,22 @@ if self_test:
     malicious_case(
         "weekly-unrecognized-enumeration",
         when("weekly-patch-release.yml", weekly_unrecognized_enumeration),
+        "weekly release enumerates GitHub releases exactly once",
+    )
+
+    def weekly_nested_string_enumeration(data):
+        # A second enumeration hidden in a double-quoted bash -c string
+        # dequotes to one word token, so only phrase containment sees it:
+        # the weekly exactly-once comparison must fail closed on it.
+        data["jobs"]["release"]["steps"].append(
+            {
+                "name": "Second enumeration",
+                "run": 'bash -c "gh release list --repo \\"$GITHUB_REPOSITORY\\" --limit 1"\n',
+            }
+        )
+    malicious_case(
+        "weekly-nested-string-enumeration",
+        when("weekly-patch-release.yml", weekly_nested_string_enumeration),
         "weekly release enumerates GitHub releases exactly once",
     )
 
