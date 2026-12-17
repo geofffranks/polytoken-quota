@@ -129,6 +129,12 @@ def effective_permissions(workflow, job):
     return perms
 
 
+def job_matrix(job):
+    """The job's declared strategy matrix, or None when it declares none."""
+    strategy = job.get("strategy")
+    return strategy.get("matrix") if isinstance(strategy, dict) else None
+
+
 def run_steps(node):
     """Every step with a run string, under a job or an entire workflow."""
     jobs = node.get("jobs")
@@ -346,25 +352,45 @@ def classified_occurrences(line, words):
     it as a word sequence: a real command's words are separate tokens,
     while a phrase nested in a string (`bash -c 'gh release upload ...'`)
     or a backtick substitution — whose backtick characters corrupt the
-    edge command words — is outside the lexer's model, so both fail
-    closed as `None`, whether they form their own simple command or ride
-    in the arguments of a head-matched one.
+    edge command words — is outside the lexer's model. That holds whether
+    the phrase forms its own simple command or rides in the arguments of
+    a head-matched one: there the containment is tested both within each
+    argument value and across the joined argument stream, so a
+    substitution with internal whitespace — which splits its words into
+    separate tokens — fails closed as `None` too. A simple command that
+    instead carries the subcommand words adjacent in an unrecognized
+    form (`gh -R owner/repo release upload ...`, where a global option
+    breaks the contiguous word match) also yields one unclassifiable
+    occurrence, so no literal-word invocation escapes the exactly-once
+    count.
     """
     phrase = " ".join(words)
+    subwords = words[1:]
     found = []
     for argv, redirects in simple_commands(line):
         values = [value for value, kind in argv]
         if values[: len(words)] == words:
-            if any(phrase in value for value in values[len(words) :]):
+            arguments = values[len(words) :]
+            if any(phrase in value for value in arguments) or phrase in " ".join(arguments):
                 found.append(None)
             else:
-                found.append((values[len(words) :], redirects))
+                found.append((arguments, redirects))
         elif any(
             values[start : start + len(words)] == words
             for start in range(1, len(values) - len(words) + 1)
         ):
             found.append(None)
         elif phrase in " ".join(values):
+            found.append(None)
+        # gh accepts global options between the command name and its
+        # subcommand (`gh -R owner/repo release upload ...`), which breaks
+        # every match form above; a simple command still carrying the
+        # subcommand words adjacent is a real invocation in an unrecognized
+        # form and fails closed rather than escaping the count.
+        elif any(
+            values[start : start + len(subwords)] == subwords
+            for start in range(len(values) - len(subwords) + 1)
+        ):
             found.append(None)
     return found
 
@@ -653,6 +679,14 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "publish runs only after successful preflight and build",
     )
     check(publish.get("permissions") == {"contents": "write"}, "publish declares exactly contents write permission")
+    # run_steps visits each step definition once, so a strategy matrix on the
+    # publish job would run the sole checked upload once per matrix entry at
+    # runtime while the checker still counts a single source occurrence; the
+    # upload is single-shot, so no matrix may be declared here.
+    check(
+        job_matrix(publish) is None,
+        "the publish job does not expand across a matrix",
+    )
     for name, job in release_jobs.items():
         expected = {"contents": "write"} if name == "publish" else {"contents": "read"}
         check(
@@ -719,6 +753,13 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
             for job in weekly["jobs"].values()
         ),
         "every weekly release job has effectively only contents and actions write access",
+    )
+    # The same runtime-versus-source accounting applies to the weekly jobs: a
+    # matrix would multiply the sole checked enumeration without adding
+    # source occurrences, so no weekly job may expand across a matrix.
+    check(
+        all(job_matrix(job) is None for job in weekly["jobs"].values()),
+        "weekly release jobs do not expand across a matrix",
     )
     check(
         str((weekly.get("concurrency") or {}).get("group", "")) == "weekly-patch-release",
@@ -928,6 +969,84 @@ if self_test:
             print(line)
         if harmless_failures:
             raise SystemExit("self-test: harmless mutations were rejected")
+
+    # Inert word/token-level checks for the classification rules: the lexer
+    # and classifier run on synthetic token lines in memory only — no
+    # workflow bypass fixture is constructed here, and the retained mutation
+    # suites above and below are replayed unchanged.
+    def occurrence_kinds(words, values):
+        line = [(value, "word") for value in values]
+        return [
+            "unclassifiable" if occurrence is None else "classified"
+            for occurrence in classified_occurrences(line, words)
+        ]
+
+    def expect_token(condition, name):
+        if not condition:
+            raise SystemExit(f"self-test: inert token-level check failed: {name}")
+
+    upload_words = ["gh", "release", "upload"]
+    list_words = ["gh", "release", "list"]
+
+    expect_token(
+        occurrence_kinds(upload_words, upload_words + ["$TAG", "a.tar.gz", "--repo", "owner/repo", "--clobber"])
+        == ["classified"],
+        "the plain sanctioned upload form classifies",
+    )
+    expect_token(
+        occurrence_kinds(list_words, list_words + ["--repo", "owner/repo", "--exclude-drafts", "--exclude-pre-releases"])
+        == ["classified"],
+        "the plain sanctioned enumeration form classifies",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, upload_words + ['bash -c "gh release upload x"']) == ["unclassifiable"],
+        "a nested phrase inside one argument fails the head-matched line closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, ["echo"] + upload_words + ["$TAG"]) == ["unclassifiable"],
+        "the command words away from the argv head fail closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, upload_words + ["$TAG", "`gh", "release", "upload`", "--repo", "owner/repo"])
+        == ["unclassifiable"],
+        "a head-matched upload carrying the phrase split across tokens fails closed",
+    )
+    expect_token(
+        occurrence_kinds(list_words, list_words + ["--exclude-drafts", "`gh", "release", "list`"])
+        == ["unclassifiable"],
+        "a head-matched enumeration carrying the phrase split across tokens fails closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, ["gh", "-R", "some/repo", "release", "upload", "f"]) == ["unclassifiable"],
+        "an unrecognized upload form with a global option fails closed",
+    )
+    expect_token(
+        occurrence_kinds(list_words, ["gh", "-R", "some/repo", "release", "list", "--limit", "1"])
+        == ["unclassifiable"],
+        "an unrecognized enumeration form with a global option fails closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, ["gh", "release", "view", "$tag", "--repo", "owner/repo"]) == [],
+        "a different gh subcommand adds no occurrence",
+    )
+    expect_token(
+        occurrence_kinds(list_words, ["gh", "workflow", "run", "release.yml", "-f", "tag=v1.2.3"]) == [],
+        "unrelated command text adds no occurrence",
+    )
+    expect_token(
+        job_matrix({"strategy": {"matrix": {"include": []}}}) is not None,
+        "a declared strategy matrix is seen",
+    )
+    expect_token(
+        job_matrix({}) is None
+        and job_matrix({"strategy": {}}) is None
+        and job_matrix({"strategy": "ubuntu-latest"}) is None,
+        "a missing, empty, or non-mapping strategy declares no matrix",
+    )
+    real_publish = yaml.safe_load((workflow_dir / "release.yml").read_text())["jobs"]["publish"]
+    expect_token(job_matrix(real_publish) is None, "the release publish job declares no matrix")
+
+    print("PASS: inert token-level classification checks")
 
     def with_ci(data_mutator):
         def mutate(path):
