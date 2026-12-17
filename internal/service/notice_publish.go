@@ -32,8 +32,8 @@ var globalChainNames = map[string]bool{
 }
 
 // buildNoticeInput projects the applied reconciliation into the notice
-// renderer's pure input. It mirrors recordHistoryIfQualified's decision data
-// (proven per-target changes, ranking, chain projection) so the published
+// renderer's pure input, reusing the proven-change and projection decision
+// data (proven per-target changes, ranking, chain projection) so the published
 // notice always reflects what was actually applied. It is pure: no filesystem
 // or network access.
 func buildNoticeInput(desired policy.Desired, s state.State, targets []RegisteredTarget, outcomes []TargetOutcome, ranks reconcile.RankLookup, publishedAt time.Time) notice.Input {

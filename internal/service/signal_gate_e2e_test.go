@@ -495,8 +495,8 @@ func TestSignalGatePublishesWithUnresolvableGroups(t *testing.T) {
 			t.Fatal("dry run wrote a journal")
 		}
 		st := f.loadState()
-		if st.Revision != 7 || len(st.ProviderOwnership) != 0 || len(st.ReconcileHistory.Records) != 0 {
-			t.Fatalf("dry run mutated state: revision=%d ownership=%+v history=%d", st.Revision, st.ProviderOwnership, len(st.ReconcileHistory.Records))
+		if st.Revision != 7 || len(st.ProviderOwnership) != 0 || len(st.EventHistory.Events) != 0 {
+			t.Fatalf("dry run mutated state: revision=%d ownership=%+v events=%d", st.Revision, st.ProviderOwnership, len(st.EventHistory.Events))
 		}
 		joined := strings.Join(f.runner.calls, "\n")
 		if !strings.Contains(joined, "quota-stage-global") {

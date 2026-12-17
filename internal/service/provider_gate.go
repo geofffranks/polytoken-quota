@@ -161,7 +161,6 @@ func (c *Coordinator) transactProviderGateReconcile(ctx context.Context, observe
 	next.PendingProviderNotice = reconcileProviderNoticeDebt(observed.PendingProviderNotice, res.Plan.Enabled, revision, freshEdits)
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, res.Outcomes)
-	c.recordHistoryIfQualified(&next, txReconcile, in, res.Outcomes, targets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: res.Outcomes, Error: err}

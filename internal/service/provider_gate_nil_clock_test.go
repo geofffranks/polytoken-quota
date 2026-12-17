@@ -60,8 +60,8 @@ func TestProviderGateReconcileWithoutClock(t *testing.T) {
 		if !ok || !own.Owned || !own.BaselinePresent || !own.BaselineValue {
 			t.Fatalf("ownership=%+v want the gate claim recorded without a clock", own)
 		}
-		if got := len(st.ReconcileHistory.Records); got != 1 {
-			t.Fatalf("history records=%d want 1", got)
+		if got := len(st.EventHistory.Events); got != 0 {
+			t.Fatalf("durable events=%d want 0 for a reserve-axis gate", got)
 		}
 		if f.journalExists() {
 			t.Fatal("journal left behind after a committed publish")
@@ -97,8 +97,8 @@ func TestProviderGateReconcileWithoutClock(t *testing.T) {
 			t.Fatalf("dry-run published a provider notice (stat err=%v)", noticeErr)
 		}
 		st := f.loadState()
-		if st.Revision != 9 || len(st.ReconcileHistory.Records) != 0 {
-			t.Fatalf("dry-run mutated state: revision=%d history=%d", st.Revision, len(st.ReconcileHistory.Records))
+		if st.Revision != 9 || len(st.EventHistory.Events) != 0 {
+			t.Fatalf("dry-run mutated state: revision=%d events=%d", st.Revision, len(st.EventHistory.Events))
 		}
 		if len(st.ProviderOwnership) != 0 {
 			t.Fatalf("dry-run recorded ownership claims: %+v", st.ProviderOwnership)

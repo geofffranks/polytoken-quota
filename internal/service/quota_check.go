@@ -98,7 +98,6 @@ func (c *Coordinator) transactQuotaCheck(ctx context.Context, recovered state.St
 					freshEdits = nil
 				}
 				next.PendingProviderNotice = reconcileProviderNoticeDebt(observed.PendingProviderNotice, res.Plan.Enabled, next.Revision, freshEdits)
-				c.recordHistoryIfQualified(&next, txQuotaCheck, in, outcomes, targets, desired)
 			}
 			next = c.recordTargetOutcomes(next, outcomes)
 		} else {
@@ -115,7 +114,6 @@ func (c *Coordinator) transactQuotaCheck(ctx context.Context, recovered state.St
 				outcomes = c.processTargets(ctx, desired, observed, next, targets, true, in.Verbose)
 				next = c.retireSyntheticPendings(next)
 				appendRoutingChangeEvents(&next, desired, outcomes, c.now())
-				c.recordHistoryIfQualified(&next, txQuotaCheck, in, outcomes, targets, desired)
 			}
 			next = c.recordTargetOutcomes(next, outcomes)
 		}

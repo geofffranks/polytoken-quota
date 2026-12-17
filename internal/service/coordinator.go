@@ -368,7 +368,6 @@ func (c *Coordinator) transactInit(ctx context.Context, recovered state.State, i
 		next, outcomes = c.reconcileAll(ctx, desired, observed, next, true)
 		next = c.recordTargetOutcomes(next, outcomes)
 	}
-	c.recordHistoryIfQualified(&next, txInit, in, outcomes, initTargets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: errors.Join(published.Warning, err)}
@@ -462,7 +461,6 @@ func (c *Coordinator) transactReconcile(ctx context.Context, recovered state.Sta
 	outcomes := c.processTargets(ctx, desired, observed, next, targets, true, in.Verbose)
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
-	c.recordHistoryIfQualified(&next, txReconcile, in, outcomes, targets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
@@ -557,7 +555,6 @@ func (c *Coordinator) transactManual(ctx context.Context, recovered state.State,
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
 	next = appendManualEvent(next, observed, kind, in, c.now())
-	c.recordHistoryIfQualified(&next, kind, in, outcomes, targets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
@@ -620,7 +617,6 @@ func (c *Coordinator) transactSetClear(ctx context.Context, recovered state.Stat
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
 	next = appendManualEvent(next, observed, kind, in, c.now())
-	c.recordHistoryIfQualified(&next, kind, in, outcomes, targets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}

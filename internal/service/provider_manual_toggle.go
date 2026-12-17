@@ -200,7 +200,6 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
 	next = appendManualEvent(next, observed, kind, in, now)
-	c.recordHistoryIfQualified(&next, kind, in, outcomes, targets, desired)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}

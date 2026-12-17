@@ -474,10 +474,13 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 		seed        map[string]state.ProviderState
 		seedOwn     map[string]state.ProviderOwnership
 		// expectation after one reconcile
-		wantConfig       func(before string) string
-		wantOwnership    map[string]state.ProviderOwnership
-		wantClaimGone    bool
-		wantHistoryCount int
+		wantConfig    func(before string) string
+		wantOwnership map[string]state.ProviderOwnership
+		wantClaimGone bool
+		// wantEvents is the number of durable events the reconcile may append.
+		// Reserve/disabled claims and legacy claims are never signal-held, so
+		// these gate transitions append no routing events.
+		wantEvents int
 		// wantProviders is the exact committed provider state list the
 		// published notice must carry (nil: no notice at all). It is written
 		// by hand per case — never derived from providerEdits — so the notice
@@ -491,9 +494,9 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			wantConfig: func(before string) string {
 				return strings.Replace(before, "    # operator-set value\n    enabled: true", "    # operator-set value\n    enabled: false", 1)
 			},
-			wantOwnership:    map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 8}},
-			wantHistoryCount: 1,
-			wantProviders:    []notice.ProviderState{{ID: "gp", Enabled: false}},
+			wantOwnership: map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 8}},
+			wantEvents:    0,
+			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: false}},
 		},
 		{
 			name:        "disabled gates off an absent-key provider and records the absent baseline",
@@ -503,9 +506,9 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 				// The key is inserted into the gp block; assert the block shape.
 				return before
 			},
-			wantOwnership:    map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 8}},
-			wantHistoryCount: 1,
-			wantProviders:    []notice.ProviderState{{ID: "gp", Enabled: false}},
+			wantOwnership: map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 8}},
+			wantEvents:    0,
+			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: false}},
 		},
 		{
 			name:        "normal restores an absent baseline by removing the key",
@@ -515,8 +518,8 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			wantConfig: func(before string) string {
 				return strings.Replace(before, "    enabled: false\n", "", 1)
 			},
-			wantClaimGone:    true,
-			wantHistoryCount: 1,
+			wantClaimGone: true,
+			wantEvents:    0,
 			// Removing the absent-baseline key re-enables the provider; the
 			// notice must report the committed effect, not the edit shape.
 			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: true}},
@@ -529,9 +532,9 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			wantConfig: func(before string) string {
 				return strings.Replace(before, "    # operator-set value\n    enabled: false", "    # operator-set value\n    enabled: true", 1)
 			},
-			wantClaimGone:    true,
-			wantHistoryCount: 1,
-			wantProviders:    []notice.ProviderState{{ID: "gp", Enabled: true}},
+			wantClaimGone: true,
+			wantEvents:    0,
+			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: true}},
 		},
 		{
 			name:        "normal releases a claim without editing when live already equals an explicit false baseline",
@@ -541,9 +544,9 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			wantConfig: func(before string) string {
 				return before
 			},
-			wantClaimGone:    true,
-			wantHistoryCount: 0,
-			wantProviders:    nil,
+			wantClaimGone: true,
+			wantEvents:    0,
+			wantProviders: nil,
 		},
 	}
 
@@ -590,8 +593,8 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 					}
 				}
 			}
-			if got := len(st.ReconcileHistory.Records); got != tc.wantHistoryCount {
-				t.Fatalf("history records=%d want %d", got, tc.wantHistoryCount)
+			if got := len(st.EventHistory.Events); got != tc.wantEvents {
+				t.Fatalf("durable events=%d want %d", got, tc.wantEvents)
 			}
 			if f.journalExists() {
 				t.Fatal("journal left behind after a committed publish")
@@ -640,8 +643,8 @@ func TestProviderGateOperatorEditConflict(t *testing.T) {
 	if f.journalExists() {
 		t.Fatal("journal written for a refused publication")
 	}
-	if got := len(st.ReconcileHistory.Records); got != 0 {
-		t.Fatalf("history records=%d want 0 on refusal", got)
+	if got := len(st.EventHistory.Events); got != 0 {
+		t.Fatalf("durable events=%d want 0 on refusal", got)
 	}
 
 	// The operator restores the owned expectation: the conflict clears, the
@@ -798,8 +801,8 @@ func TestProviderGateRegisteredProjectSafety(t *testing.T) {
 		}
 		st := f.loadState()
 		f.requireNoPendingEdit(t, st)
-		if len(st.ReconcileHistory.Records) != 0 {
-			t.Fatalf("history records=%d want 0 (quota/history stay independent of the failed edit)", len(st.ReconcileHistory.Records))
+		if len(st.EventHistory.Events) != 0 {
+			t.Fatalf("durable events=%d want 0 (quota/history stay independent of the failed edit)", len(st.EventHistory.Events))
 		}
 	})
 }
@@ -841,8 +844,8 @@ func TestProviderGateDryRunNoPublish(t *testing.T) {
 		t.Fatal("dry-run wrote a journal")
 	}
 	st := f.loadState()
-	if st.Revision != 9 || len(st.ReconcileHistory.Records) != 0 {
-		t.Fatalf("dry-run mutated state: revision=%d history=%d", st.Revision, len(st.ReconcileHistory.Records))
+	if st.Revision != 9 || len(st.EventHistory.Events) != 0 {
+		t.Fatalf("dry-run mutated state: revision=%d events=%d", st.Revision, len(st.EventHistory.Events))
 	}
 	if len(st.ProviderOwnership) != 0 {
 		t.Fatalf("dry-run recorded ownership claims: %+v", st.ProviderOwnership)
@@ -957,7 +960,7 @@ func TestProviderGateAtomicPublishConflictAndRecover(t *testing.T) {
 // --- check --reconcile wiring -------------------------------------------------
 
 func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
-	t.Run("check --reconcile gates off and records quota, events and history", func(t *testing.T) {
+	t.Run("check --reconcile gates off and records quota observations", func(t *testing.T) {
 		f := newGateFixture(t, []string{"gp"}, nil)
 		f.desired.Providers[policy.MappingID("gp")] = policy.Mapping{Quota: &policy.QuotaConfig{Adapter: "codex", FreshnessTTL: 30 * time.Minute, BalanceGroup: "default", Weight: 1}}
 		before := f.readGlobalConfig()
@@ -979,8 +982,8 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		if st.Providers["gp"].QuotaSnapshot == nil || st.Providers["gp"].QuotaAttempt == nil {
 			t.Fatalf("quota observations not persisted: %+v", st.Providers["gp"])
 		}
-		if len(st.ReconcileHistory.Records) != 1 {
-			t.Fatalf("history records=%d want 1 for the proven provider change", len(st.ReconcileHistory.Records))
+		if len(st.EventHistory.Events) != 0 {
+			t.Fatalf("durable events=%d want 0 for a reserve-axis gate", len(st.EventHistory.Events))
 		}
 		if own := st.ProviderOwnership["gp"]; !own.Owned || !own.BaselinePresent {
 			t.Fatalf("ownership=%+v want the recorded claim", own)
@@ -1028,8 +1031,8 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		if st.Providers["pp"].QuotaSnapshot == nil {
 			t.Fatalf("quota observation lost on refusal: %+v", st.Providers["pp"])
 		}
-		if len(st.ReconcileHistory.Records) != 0 {
-			t.Fatalf("history records=%d want 0 on refusal", len(st.ReconcileHistory.Records))
+		if len(st.EventHistory.Events) != 0 {
+			t.Fatalf("durable events=%d want 0 on refusal", len(st.EventHistory.Events))
 		}
 		// A refused gate publishes no notice of any shape.
 		if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
