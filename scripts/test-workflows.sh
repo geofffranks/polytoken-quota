@@ -336,6 +336,19 @@ def simple_commands(line):
     return commands
 
 
+def words_in_order(needles, values):
+    """True when every needle occurs in values in order, other tokens allowed
+    between them: an in-order, non-contiguous subsequence by exact value."""
+    cursor = 0
+    for needle in needles:
+        while cursor < len(values) and values[cursor] != needle:
+            cursor += 1
+        if cursor == len(values):
+            return False
+        cursor += 1
+    return True
+
+
 def classified_occurrences(line, words):
     """The occurrences of the command word sequence in one lexed line.
 
@@ -361,8 +374,10 @@ def classified_occurrences(line, words):
     instead carries the subcommand words adjacent in an unrecognized
     form (`gh -R owner/repo release upload ...`, where a global option
     breaks the contiguous word match) also yields one unclassifiable
-    occurrence, so no literal-word invocation escapes the exactly-once
-    count.
+    occurrence — and so does a literal gh command carrying the group and
+    leaf in order despite intervening tokens (`gh release -R owner/repo
+    upload ...`, an inherited option placed after the group) — so no
+    literal-word invocation escapes the exactly-once count as absent.
     """
     phrase = " ".join(words)
     subwords = words[1:]
@@ -391,6 +406,17 @@ def classified_occurrences(line, words):
             values[start : start + len(subwords)] == subwords
             for start in range(len(values) - len(subwords) + 1)
         ):
+            found.append(None)
+        # gh also accepts inherited options after the group (`gh release -R
+        # owner/repo upload ...`), leaving the group and leaf in order but no
+        # longer adjacent, so the fallback above sees nothing and the
+        # invocation would escape the exactly-once count as absent. A literal
+        # gh command carrying the group and leaf in order despite intervening
+        # tokens is conservatively ambiguous to this model, so it fails closed
+        # as one unclassifiable occurrence; exact token equality keeps
+        # unrelated forms (a different leaf, or an operand like `release.yml`)
+        # out of the match.
+        elif values and values[0] == words[0] and words_in_order(subwords, values[1:]):
             found.append(None)
     return found
 
@@ -1024,6 +1050,20 @@ if self_test:
         occurrence_kinds(list_words, ["gh", "-R", "some/repo", "release", "list", "--limit", "1"])
         == ["unclassifiable"],
         "an unrecognized enumeration form with a global option fails closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, ["gh", "release", "-R", "some/repo", "upload", "f"])
+        == ["unclassifiable"],
+        "an upload with an option between the group and leaf fails closed",
+    )
+    expect_token(
+        occurrence_kinds(list_words, ["gh", "release", "--repo", "some/repo", "list", "--limit", "1"])
+        == ["unclassifiable"],
+        "an enumeration with an option between the group and leaf fails closed",
+    )
+    expect_token(
+        occurrence_kinds(upload_words, ["gh", "release", "view", "upload", "$tag"]) == ["unclassifiable"],
+        "an in-order group and leaf across other words stays conservatively unclassifiable",
     )
     expect_token(
         occurrence_kinds(upload_words, ["gh", "release", "view", "$tag", "--repo", "owner/repo"]) == [],
