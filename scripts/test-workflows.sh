@@ -147,6 +147,16 @@ OPERATOR_CHARACTERS = "|&;<>()"
 REDIRECT_CHARACTERS = "<>&|("
 
 
+class LexError(ValueError):
+    """A run block the lexer cannot parse. `partial` holds the logical lines
+    completed before the error: bash executes those complete commands before
+    reporting the syntax error, so the checks must still see them."""
+
+    def __init__(self, message, partial):
+        super().__init__(message)
+        self.partial = partial
+
+
 def lex_run(run):
     """Lex a run block into logical lines of (value, kind) token pairs.
 
@@ -233,7 +243,7 @@ def lex_run(run):
                 word.append(run[i])
                 i += 1
             if i >= length:
-                raise ValueError("unterminated single quote")
+                raise LexError("unterminated single quote", lines)
             i += 1
             continue
         if char == '"':
@@ -256,11 +266,11 @@ def lex_run(run):
                 word.append(inner)
                 i += 1
             if not closed:
-                raise ValueError("unterminated double quote")
+                raise LexError("unterminated double quote", lines)
             continue
         if char == "\\":
             if i + 1 >= length:
-                raise ValueError("trailing backslash")
+                raise LexError("trailing backslash", lines)
             word.append(run[i + 1])  # escaped character is literal word data
             in_word = True
             i += 2
@@ -282,54 +292,96 @@ def is_redirect_operator(value):
     return "<" in body or ">" in body
 
 
-def simple_command_span(line, start):
-    """Tokens of the simple command beginning at `start`: up to the first
-    unquoted operator that is not itself a redirection. Redirect operators
-    and everything after them stay inside the span, where the checks can
-    see what they would otherwise let hide."""
-    span = []
-    for token in line[start:]:
-        value, kind = token
-        if kind == "operator" and not is_redirect_operator(value):
-            break
-        span.append(token)
-    return span
+def simple_commands(line):
+    """Split a lexed logical line into its simple commands, one per
+    non-redirection operator, each as (argv, redirects).
+
+    argv holds the command's word tokens in order — the words bash would
+    use as the command name and its arguments — with redirection targets
+    excluded. redirects holds the value of every redirection operator in
+    the command, wherever it is placed: leading, interposed, or trailing.
+    A redirection operator does not end a simple command (matching bash),
+    so a command cannot hide past one, and the word after a redirection
+    operator is that redirection's target, not a command word.
+    """
+    commands = []
+    argv = []
+    redirects = []
+    index = 0
+    while index < len(line):
+        value, kind = line[index]
+        if kind == "operator" and is_redirect_operator(value):
+            redirects.append(value)
+            index += 1
+            if index < len(line) and line[index][1] == "word":
+                index += 1  # the target belongs to the redirection, not argv
+            continue
+        if kind == "operator":
+            if argv or redirects:
+                commands.append((argv, redirects))
+            argv = []
+            redirects = []
+            index += 1
+            continue
+        argv.append(line[index])
+        index += 1
+    if argv or redirects:
+        commands.append((argv, redirects))
+    return commands
+
+
+def classified_occurrences(line, words):
+    """The occurrences of the command word sequence in one lexed line.
+
+    An occurrence is a simple command whose argv begins with the command
+    words (dequoted values, quoting transparent): the head of the command
+    after any leading redirections — never an arbitrary argv subsequence,
+    since `echo gh release upload ...` names the command without running
+    it. When the words appear away from the head instead, the form is not
+    confidently classifiable (an `echo` diagnostic, or a shell keyword
+    such as `then` before the command), so it yields one unclassifiable
+    occurrence (`None`) and fails closed.
+    """
+    found = []
+    for argv, redirects in simple_commands(line):
+        values = [value for value, kind in argv]
+        if values[: len(words)] == words:
+            found.append((values[len(words) :], redirects))
+        elif any(
+            values[start : start + len(words)] == words
+            for start in range(1, len(values) - len(words) + 1)
+        ):
+            found.append(None)
+    return found
 
 
 def command_occurrences(node, command):
     """Every occurrence of the command word sequence across all run blocks.
 
-    Counting and classification share this one token stream: an occurrence
-    is a consecutive run of word tokens spelling the command (quoting is
-    transparent in the dequoted value), wherever it appears. Each occurrence
-    is returned as the token span of its simple command — the words after
-    the command name, up to the first non-redirect operator — so the
-    exactly-once checks can require the sole occurrence to classify into the
-    supported form. A run block the lexer cannot parse contributes one
-    unclassifiable occurrence when its raw text could still name the
-    command, failing closed.
+    Counting and classification share this one token stream. Each
+    occurrence is returned as (arguments, redirects) for its simple
+    command: `arguments` holds the dequoted argument values in order after
+    the command words, and `redirects` holds every redirection operator
+    value in that command, wherever placed — so the exactly-once checks
+    can require the sole occurrence to classify into the supported form,
+    and no redirection of any placement escapes the classification.
+    A run block the lexer cannot parse contributes the occurrences of the
+    logical lines completed before the error — bash runs those complete
+    commands before reporting the syntax error — plus one unclassifiable
+    occurrence (`None`) for the unparseable remainder, failing closed.
     """
     words = command.split()
     occurrences = []
     for step in run_steps(node):
         try:
             lines = lex_run(step["run"])
-        except ValueError:
-            pattern = r"\s+".join(re.escape(word) for word in words)
-            if re.search(pattern, step["run"]):
-                occurrences.append(None)
+        except LexError as error:
+            for line in error.partial:
+                occurrences.extend(classified_occurrences(line, words))
+            occurrences.append(None)
             continue
         for line in lines:
-            index = 0
-            while index + len(words) <= len(line):
-                if all(
-                    line[index + offset][0] == words[offset] and line[index + offset][1] == "word"
-                    for offset in range(len(words))
-                ):
-                    occurrences.append(simple_command_span(line, index + len(words)))
-                    index += len(words)
-                else:
-                    index += 1
+            occurrences.extend(classified_occurrences(line, words))
     return occurrences
 
 
@@ -620,18 +672,17 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "only the publish job uploads release assets, as a single parseable invocation",
     )
     if len(publish_upload_occurrences) == 1 and publish_upload_occurrences[0] is not None:
-        # The approved upload form contains no redirection, so any redirection
-        # in the simple command — of any spelling, since one would otherwise
-        # let trailing operands hide past a span boundary — is rejected
-        # outright.
+        arguments, redirects = publish_upload_occurrences[0]
+        # The approved upload form contains no redirection, so any
+        # redirection in its simple command — of any spelling, and wherever
+        # placed: leading, interposed, or trailing — is rejected outright,
+        # since one would otherwise let trailing operands hide past a
+        # classification boundary.
         check(
-            not any(
-                kind == "operator" and is_redirect_operator(value)
-                for value, kind in publish_upload_occurrences[0]
-            ),
+            not redirects,
             "the publish upload invocation uses no shell redirections",
         )
-        operands = upload_asset_operands([value for value, kind in publish_upload_occurrences[0]])
+        operands = upload_asset_operands(arguments)
         check(
             operands is not None and sorted(operands) == sorted(EXPECTED_ASSETS),
             "the publish upload lists exactly the four archives plus checksums.txt as operands",
@@ -666,8 +717,9 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     )
     # The enumeration command is counted and classified from the same token
     # stream as the upload: exactly one occurrence, and that sole occurrence
-    # must classify into the supported form. Flags are checked only within
-    # the occurrence's own span, and a disabled exclusion
+    # must classify into the supported form. Flags are checked only among the
+    # actual option arguments — redirection operators and their targets are
+    # filenames for the shell, not options to gh — and a disabled exclusion
     # (--exclude-drafts=false) cannot pass.
     list_occurrences = command_occurrences(weekly, "gh release list")
     check(
@@ -675,13 +727,13 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
         "weekly release enumerates GitHub releases exactly once",
     )
     if len(list_occurrences) == 1 and list_occurrences[0] is not None:
-        list_values = [value for value, kind in list_occurrences[0]]
+        arguments, _ = list_occurrences[0]
         check(
-            "--exclude-drafts" in list_values
-            and "--exclude-pre-releases" in list_values
+            "--exclude-drafts" in arguments
+            and "--exclude-pre-releases" in arguments
             and not any(
                 value.startswith("--exclude-drafts=") or value.startswith("--exclude-pre-releases=")
-                for value in list_values
+                for value in arguments
             ),
             "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
         )
@@ -1140,6 +1192,100 @@ if self_test:
         "only the publish job uploads release assets, as a single parseable invocation",
     )
 
+    def publish_echo_only_upload(data):
+        # A diagnostic echo names the upload command without running it: the
+        # words sit away from the argv head, so the step yields an
+        # unclassifiable occurrence and the publish job has no parseable
+        # upload that could satisfy the exactly-once check.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace("gh release upload", "echo gh release upload")
+    malicious_case(
+        "publish-echo-only-upload",
+        when("release.yml", publish_echo_only_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_echo_diagnostic_upload(data):
+        # A diagnostic echo alongside the real upload is not confidently
+        # classifiable either: it must break the exactly-once comparison
+        # instead of passing as a second unparsed command.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Announce the upload",
+                "run": "echo gh release upload \"$TAG\" notes.txt\n",
+            }
+        )
+    malicious_case(
+        "publish-echo-diagnostic-upload",
+        when("release.yml", publish_echo_diagnostic_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_leading_redirect_upload(data):
+        # A redirection before the executable is part of the upload's simple
+        # command: the classified occurrence must still see it, so the
+        # no-redirection rule rejects this spelling.
+        for step in data["jobs"]["publish"]["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and "gh release upload" in step["run"]:
+                step["run"] = step["run"].replace("gh release upload", "2>/dev/null gh release upload")
+    malicious_case(
+        "publish-leading-redirect-upload",
+        when("release.yml", publish_leading_redirect_upload),
+        "the publish upload invocation uses no shell redirections",
+    )
+
+    def publish_second_redirect_upload(data):
+        # A trailing redirection does not end the command: this second upload
+        # is still counted and breaks exactly-once.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": "gh release upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber > /dev/null\n",
+            }
+        )
+    malicious_case(
+        "publish-second-redirect-upload",
+        when("release.yml", publish_second_redirect_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_interposed_redirect_upload(data):
+        # A redirection between the executable and its arguments does not
+        # hide the command: the argv is recognized across it and this second
+        # upload breaks exactly-once. The old adjacent-word matcher saw no
+        # three adjacent command words here at all.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": "gh release >/dev/null upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber\n",
+            }
+        )
+    malicious_case(
+        "publish-interposed-redirect-upload",
+        when("release.yml", publish_interposed_redirect_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
+    def publish_lex_error_after_upload(data):
+        # Bash executes the complete upload before reporting the unmatched
+        # quote: the completed line must still count, and the unparseable
+        # remainder must fail closed as an unclassifiable occurrence.
+        data["jobs"]["publish"]["steps"].append(
+            {
+                "name": "Upload notes",
+                "run": (
+                    "gh 'release' upload \"$TAG\" notes.txt --repo \"$GITHUB_REPOSITORY\" --clobber\n"
+                    "echo 'unterminated\n"
+                ),
+            }
+        )
+    malicious_case(
+        "publish-lex-error-after-upload",
+        when("release.yml", publish_lex_error_after_upload),
+        "only the publish job uploads release assets, as a single parseable invocation",
+    )
+
     def publish_continuation_split_upload(data):
         # The second upload's raw text never contains the single-space command
         # phrase, so only whitespace-normalized recognition across every run
@@ -1266,6 +1412,23 @@ if self_test:
     malicious_case(
         "weekly-flag-via-pipeline-command",
         when("weekly-patch-release.yml", weekly_flag_via_pipeline_command),
+        "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
+    )
+
+    def weekly_flag_via_redirect_target(data):
+        # A redirection target is a filename for the shell, not an option to
+        # gh: bash passes only --exclude-drafts here, so the sole enumeration
+        # must not count the target as the missing --exclude-pre-releases.
+        for job in data["jobs"].values():
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace(
+                        " --exclude-drafts --exclude-pre-releases",
+                        " --exclude-drafts > --exclude-pre-releases",
+                    )
+    malicious_case(
+        "weekly-flag-via-redirect-target",
+        when("weekly-patch-release.yml", weekly_flag_via_redirect_target),
         "weekly release excludes drafts and pre-releases with effective (non-disabled) flags",
     )
 
