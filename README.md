@@ -196,11 +196,14 @@ beyond 100% — **regardless of PAYG state**. Known blind spot: with
 `payg_enabled: true`, pay-as-you-go credit spend and the monthly overage cap
 are not exposed by these endpoints, so routing stops conservatively at the
 budget cliff until the published reset instead of tracking prepaid credit.
-Calendar month/year window lengths are never invented: budget and month/year
-limits carry no cycle period, so they never drive the pace signal and can
-only serve as the earliest-future-reset fallback; well-defined limits
-(minute/hour/day/week × `period_count`) publish real periods and participate
-normally.
+The budget is a calendar month whose start the endpoint never reports; per
+operator decision it is assumed to start one calendar month before the
+budget's `resets_at`, so the `budget-month` window publishes a real period
+and participates in the use-it-or-lose-it pace signal and the quota-cycle
+anchor like any other qualifying window. Spending-limit windows publish real
+periods for well-defined minute/hour/day/week × `period_count` definitions
+and participate normally; calendar month/year *limit* windows still carry no
+period and can only serve as the earliest-future-reset fallback.
 
 Both Beta contracts are mandatory evidence, reviewed quarterly with synthetic
 fixtures under `contract/testdata/quota/mistral/`; doctor, polling, release

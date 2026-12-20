@@ -302,8 +302,8 @@ func TestMistralBudgetWindowDecodes(t *testing.T) {
 	if w.UsagePercent == nil || *w.UsagePercent != 42.5 {
 		t.Fatalf("usage percent=%v want the reported 42.5", w.UsagePercent)
 	}
-	if w.Period != nil {
-		t.Fatal("calendar month window must never carry an invented Period")
+	if w.Period == nil || *w.Period != 31*24*time.Hour {
+		t.Fatalf("period=%v want the assumed month (2027-01-01 minus one month = 31 days)", w.Period)
 	}
 	if w.ResetAt == nil || !w.ResetAt.Equal(mustParseTime(t, mistralTestResetAt)) {
 		t.Fatalf("reset=%v want %s", w.ResetAt, mistralTestResetAt)
@@ -416,10 +416,10 @@ func TestMistralPeriodAndResetRules(t *testing.T) {
 func periodPtr(d time.Duration) *time.Duration { return &d }
 
 // TestMistralGenericSignalIntegration asserts decoded Mistral windows flow
-// through the generic reset-anchor and remaining math: the budget window
-// (Period nil) never anchors but its future reset serves as the fallback,
-// and a day-period limit window with a future reset becomes the quota-cycle
-// anchor.
+// through the generic reset-anchor and remaining math: the budget window's
+// assumed month period (31 days, one month before its 2027-01-01 reset)
+// outranks the day-period limit's 24h, so the budget reset anchors the quota
+// cycle both with and without the limit window present.
 func TestMistralGenericSignalIntegration(t *testing.T) {
 	doer := mistralStub()
 	doer.bodies["/v1/billing/spending-limits/me"] = []byte(`{"user":{"limits":[{"amount":100,"period":"day","period_count":1,"product":"api","used":10,"resets_at":"2026-12-21T00:00:00Z"}]},"api_keys":[],"blocked":{"api":null}}`)
@@ -430,11 +430,11 @@ func TestMistralGenericSignalIntegration(t *testing.T) {
 	}
 	asOf := mustParseTime(t, mistralTestNow)
 	anchor := snap.NextResetAt()
-	if anchor == nil || !anchor.Equal(mustParseTime(t, "2026-12-21T00:00:00Z")) {
-		t.Fatalf("anchor=%v want the day-limit reset (quota-cycle anchor)", anchor)
+	if anchor == nil || !anchor.Equal(mustParseTime(t, mistralTestResetAt)) {
+		t.Fatalf("anchor=%v want the budget month reset (longest qualifying period)", anchor)
 	}
-	// Without the limit window, the budget's future reset is only the
-	// earliest-future fallback.
+	// Without the limit window, the budget reset still anchors: it is the
+	// only qualifying quota-cycle window.
 	doer.bodies["/v1/billing/spending-limits/me"] = []byte(mistralTestLimitsEmptyBody)
 	snap, err = src.Fetch(context.Background())
 	if err != nil {
@@ -442,7 +442,7 @@ func TestMistralGenericSignalIntegration(t *testing.T) {
 	}
 	fallback := snap.NextResetAt()
 	if fallback == nil || !fallback.Equal(mustParseTime(t, mistralTestResetAt)) {
-		t.Fatalf("fallback=%v want the budget reset as earliest-future fallback", fallback)
+		t.Fatalf("fallback=%v want the budget reset as the quota-cycle anchor", fallback)
 	}
 	_ = asOf
 }

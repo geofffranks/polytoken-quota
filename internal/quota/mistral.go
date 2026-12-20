@@ -44,10 +44,13 @@
 // Provider-supplied strings are never copied into snapshots: window names are
 // adapter-fixed, and blocked reasons/messages, limit and key IDs, and
 // user-group IDs are never decoded into observable fields. Resets are
-// published only when present and parseable; calendar month/year window
-// lengths are never invented, so budget and month/year limits carry no Period
-// and can only serve as the generic earliest-future-reset fallback, never as
-// the quota-cycle anchor or a pace signal.
+// published only when present and parseable. The budget window's calendar
+// month length is not reported by the endpoint; per operator decision it is
+// assumed to start one calendar month before resets_at, giving the budget
+// window a real Period that drives the pace signal and can anchor the quota
+// cycle. Spending-limit windows publish periods only for well-defined
+// minute/hour/day/week × period_count definitions; calendar month/year limit
+// windows still carry no Period.
 //
 // Credentials are transient: MISTRAL_API_KEY is resolved once per fetch,
 // attached as a Bearer header to both requests, and discarded. Evidence,
@@ -99,7 +102,7 @@ func MistralBudgetEvidence(_ time.Time) Evidence {
 		Endpoint:    mistralBudgetEndpoint,
 		Method:      http.MethodGet,
 		AuthType:    "bearer-api-key",
-		SchemaNote:  "api_budget with initial_budget, usage_percentage 0-100, required reset_at, and windows; the first month window (amount/used/usage_percentage/resets_at) is authoritative, its reported usage_percentage drives usage/remaining/exhaustion with the top-level summary percentage as fallback and used/amount arithmetic last, and the top-level month summary is a cross-checked duplicate; vibe_budget is ignored; Beta endpoint reviewed quarterly",
+		SchemaNote:  "api_budget with initial_budget, usage_percentage 0-100, required reset_at, and windows; the first month window (amount/used/usage_percentage/resets_at) is authoritative, its reported usage_percentage drives usage/remaining/exhaustion with the top-level summary percentage as fallback and used/amount arithmetic last, and the top-level month summary is a cross-checked duplicate; the budget month is assumed to start one calendar month before resets_at (operator decision) giving the window a real Period; vibe_budget is ignored; Beta endpoint reviewed quarterly",
 		FixturePath: "contract/testdata/quota/mistral/budget.json",
 		RecordedAt:  mistralEvidenceRecordedAt(),
 		ReviewBy:    mistralEvidenceRecordedAt().AddDate(0, 3, 0), // quarterly Beta review
@@ -506,9 +509,15 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 
 	// Reset: the window's resets_at, else the top-level reset_at. Published
 	// only when present and parseable; a present-but-unparseable reset marks
-	// the section partial. Calendar month lengths are never invented, so
-	// Period stays nil and this window can only be the generic
-	// earliest-future-reset fallback.
+	// the section partial.
+	//
+	// The budget is a calendar month, but the endpoint never reports when
+	// that month started — only resets_at. Per operator decision, the month
+	// is assumed to start one calendar month before resets_at, so the
+	// window publishes a real Period (resets_at minus one month) and can
+	// drive the use-it-or-lose-it pace signal and anchor the quota cycle.
+	// Without a parseable reset, no period is invented and the window stays
+	// signal-inert.
 	resetRaw := win.ResetsAt
 	if resetRaw == nil {
 		resetRaw = detail.ResetAt
@@ -519,6 +528,9 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 			partial = true
 		} else {
 			w.ResetAt = &reset
+			assumedStart := reset.AddDate(0, -1, 0)
+			period := reset.Sub(assumedStart)
+			w.Period = &period
 		}
 	}
 
