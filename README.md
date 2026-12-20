@@ -172,10 +172,14 @@ standard Studio/API key family with the transient `MISTRAL_API_KEY` credential
 
 - `GET https://api.mistral.ai/v1/billing/budget` — the included API budget
   (`api_budget`), published as a single `budget-month` window from the budget's
-  `month` window (`used`/`amount`, with `usage_percentage` kept consistent so
-  remaining and availability always agree). The top-level month summary is a
-  cross-checked duplicate; conflicting duplicates fail the section closed.
-  `vibe_budget` is ignored.
+  `month` window. The reported `usage_percentage` drives usage, remaining
+  quota, and exhaustion: the month window's percentage wins, the top-level
+  summary percentage is the fallback when the month window reports none, and
+  the `used`/`amount` arithmetic is only the last-resort fallback. Raw amounts
+  are validated as before but never replace the reported percentage, so
+  remaining and availability always follow the reported signal. The top-level
+  month summary is a cross-checked duplicate; conflicting duplicates fail the
+  section closed. `vibe_budget` is ignored.
 - `GET https://api.mistral.ai/v1/billing/spending-limits/me` — the owner's and
   current key's spending limits, filtered to API-applicable products, plus the
   shared-limit `blocked.api` state.

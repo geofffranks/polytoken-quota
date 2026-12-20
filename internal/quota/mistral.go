@@ -33,8 +33,13 @@
 // named "month" (falling back to the top-level summary when no month window
 // exists); a month window whose usage_percentage conflicts with the top-level
 // summary beyond provider rounding tolerance is malformed and fails the
-// budget section closed. UsagePercent is always derived from Used/Limit when
-// the numeric pair is present, so Remaining() and availability agree.
+// budget section closed. The reported usage_percentage drives the published
+// window: the month window's percentage wins, the top-level summary
+// percentage is the fallback when the month window reports none, and the
+// used/amount arithmetic is the last resort. When a percentage is reported,
+// the raw amounts are validated but Used stays unset, so Remaining()
+// consumes UsagePercent and the reported percentage drives the remaining
+// quota and budget exhaustion.
 //
 // Provider-supplied strings are never copied into snapshots: window names are
 // adapter-fixed, and blocked reasons/messages, limit and key IDs, and
@@ -94,7 +99,7 @@ func MistralBudgetEvidence(_ time.Time) Evidence {
 		Endpoint:    mistralBudgetEndpoint,
 		Method:      http.MethodGet,
 		AuthType:    "bearer-api-key",
-		SchemaNote:  "api_budget with initial_budget, usage_percentage 0-100, required reset_at, and windows; the first month window (amount/used/usage_percentage/resets_at) is authoritative and the top-level month summary is a cross-checked duplicate; vibe_budget is ignored; Beta endpoint reviewed quarterly",
+		SchemaNote:  "api_budget with initial_budget, usage_percentage 0-100, required reset_at, and windows; the first month window (amount/used/usage_percentage/resets_at) is authoritative, its reported usage_percentage drives usage/remaining/exhaustion with the top-level summary percentage as fallback and used/amount arithmetic last, and the top-level month summary is a cross-checked duplicate; vibe_budget is ignored; Beta endpoint reviewed quarterly",
 		FixturePath: "contract/testdata/quota/mistral/budget.json",
 		RecordedAt:  mistralEvidenceRecordedAt(),
 		ReviewBy:    mistralEvidenceRecordedAt().AddDate(0, 3, 0), // quarterly Beta review
@@ -417,31 +422,49 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 	}
 	if win == nil {
 		win = &mistralBudgetWindowWire{
-			Amount:       detail.InitialBudget,
-			UsagePercent: detail.UsagePercent,
-			ResetsAt:     detail.ResetAt,
+			Amount:   detail.InitialBudget,
+			ResetsAt: detail.ResetAt,
 		}
 	} else if win.UsagePercent != nil && detail.UsagePercent != nil &&
 		finite(*win.UsagePercent) && finite(*detail.UsagePercent) &&
 		math.Abs(*win.UsagePercent-*detail.UsagePercent) > mistralBudgetPercentTolerance {
 		return mistralBudget{}, errors.New("mistral: conflicting duplicate budget usage")
 	}
+	// The top-level summary percentage is the fallback when the month window
+	// reports none (or when no month window exists). A non-finite summary
+	// percentage fails the section closed whenever it would be consulted.
+	summaryPercent := detail.UsagePercent
+	summaryConsulted := win.UsagePercent == nil
+	if summaryConsulted && summaryPercent != nil && !finite(*summaryPercent) {
+		return mistralBudget{}, errors.New("mistral: api_budget has an invalid usage percentage")
+	}
 
 	out := mistralBudget{}
 	partial := false
 
-	// Percent handling. The numeric pair wins; percent is the fallback and
-	// the consistency companion when only a limit is known.
-	var percent *float64
-	if win.UsagePercent != nil {
-		if !finite(*win.UsagePercent) {
-			return mistralBudget{}, errors.New("mistral: api_budget has an invalid usage percentage")
+	// Percent handling. The reported usage_percentage wins: the month
+	// window's percentage, else the top-level summary percentage. The
+	// used/amount arithmetic is only the fallback when neither reports a
+	// percentage.
+	percentOf := func(v *float64) *float64 {
+		if v == nil {
+			return nil
 		}
-		p := clampRange(*win.UsagePercent, 0, 100)
-		if *win.UsagePercent < 0 || *win.UsagePercent > 100 {
+		if !finite(*v) {
+			return nil
+		}
+		p := clampRange(*v, 0, 100)
+		if *v < 0 || *v > 100 {
 			partial = true // out-of-range percent is clamped, treated as partial
 		}
-		percent = &p
+		return &p
+	}
+	percent := percentOf(win.UsagePercent)
+	if percent == nil && summaryConsulted {
+		percent = percentOf(summaryPercent)
+	}
+	if win.UsagePercent != nil && !finite(*win.UsagePercent) {
+		return mistralBudget{}, errors.New("mistral: api_budget has an invalid usage percentage")
 	}
 
 	w := QuotaWindow{Name: mistralBudgetWindowName}
@@ -453,25 +476,30 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 			return mistralBudget{}, errors.New("mistral: api_budget has an invalid amount")
 		}
 	}
-	if win.Amount != nil && *win.Amount > 0 {
-		w.Limit = win.Amount
-		if win.Used != nil {
-			if !finiteNonNegative(*win.Used) {
-				return mistralBudget{}, errors.New("mistral: api_budget has an invalid used value")
-			}
-			if *win.Used > *win.Amount {
-				return mistralBudget{}, errors.New("mistral: budget used exceeds its amount")
-			}
-			w.Used = win.Used
-			// Keep UsagePercent consistent with Used/Limit so Remaining()
-			// and the availability derivation always agree.
-			p := clampRange(*win.Used / *win.Amount * 100, 0, 100)
-			w.UsagePercent = &p
-		} else if percent != nil {
-			w.UsagePercent = percent
+	if win.Amount != nil && *win.Amount > 0 && win.Used != nil {
+		// Raw amounts are validated as before even when a percentage is
+		// reported; they just never replace it.
+		if !finiteNonNegative(*win.Used) {
+			return mistralBudget{}, errors.New("mistral: api_budget has an invalid used value")
 		}
-	} else if percent != nil {
+		if *win.Used > *win.Amount {
+			return mistralBudget{}, errors.New("mistral: budget used exceeds its amount")
+		}
+	}
+	if percent != nil {
+		// The reported percentage drives usage, remaining quota, and
+		// exhaustion. Used stays unset so Remaining() consumes UsagePercent,
+		// and no separate exhaustion calculation is needed.
+		if win.Amount != nil && *win.Amount > 0 {
+			w.Limit = win.Amount
+		}
 		w.UsagePercent = percent
+	} else if win.Amount != nil && *win.Amount > 0 && win.Used != nil {
+		// Arithmetic fallback: no reported percentage anywhere.
+		w.Limit = win.Amount
+		w.Used = win.Used
+		p := clampRange(*win.Used / *win.Amount * 100, 0, 100)
+		w.UsagePercent = &p
 	} else {
 		return mistralBudget{}, errors.New("mistral: api_budget has no usable budget signal")
 	}

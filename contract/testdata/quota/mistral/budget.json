@@ -1,6 +1,6 @@
 {
   "api_budget": {
-    "initial_budget": 100,
+    "initial_budget": 30,
     "usage_percentage": 42.5,
     "currency": "EUR",
     "reset_at": "2027-01-01T00:00:00Z",
@@ -9,8 +9,8 @@
       {
         "name": "month",
         "counts_for": "customer",
-        "amount": 100,
-        "used": 42.5,
+        "amount": 30,
+        "used": 1.87,
         "usage_percentage": 42.5,
         "resets_at": "2027-01-01T00:00:00Z"
       }
