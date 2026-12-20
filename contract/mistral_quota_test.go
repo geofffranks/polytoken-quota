@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -127,17 +128,22 @@ func TestMistralContractFixtures(t *testing.T) {
 		t.Fatalf("mapping id = %q, want the enrolled provider mapping id", snap.MappingID)
 	}
 
-	// Budget window: authoritative month window, numeric pair, no invented
+	// Budget window: authoritative month window; the reported
+	// usage_percentage drives usage and remaining quota (raw amounts are
+	// validated but never replace it, so Used stays unset), no invented
 	// calendar Period, reset published.
 	budget := contractFindWindow(snap.Windows, "budget-month")
 	if budget == nil {
 		t.Fatal("missing budget-month window")
 	}
-	if budget.Used == nil || *budget.Used != 42.5 || budget.Limit == nil || *budget.Limit != 100 {
-		t.Fatalf("budget window = %+v", budget)
+	if budget.Used != nil || budget.Limit == nil || *budget.Limit != 30 {
+		t.Fatalf("budget window = %+v, want Used unset with Limit 30 (reported percentage drives)", budget)
 	}
 	if budget.UsagePercent == nil || *budget.UsagePercent != 42.5 {
-		t.Fatalf("budget usage percent = %v, want 42.5 consistent with used/limit", budget.UsagePercent)
+		t.Fatalf("budget usage percent = %v, want the reported 42.5", budget.UsagePercent)
+	}
+	if rem := budget.Remaining(); rem == nil || math.Abs(*rem-0.575) > 1e-9 {
+		t.Fatalf("budget remaining = %v, want 0.575 (complement of the reported percentage)", rem)
 	}
 	if budget.Period != nil {
 		t.Fatal("calendar month window must not carry an invented Period")

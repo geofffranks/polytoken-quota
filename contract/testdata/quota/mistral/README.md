@@ -8,8 +8,10 @@ used or committed.
 
 - `budget.json` — shape of `GET /v1/billing/budget`: `api_budget` with its
   `month` window plus the duplicated top-level month summary, and an ignored
-  `vibe_budget`. The adapter treats the first `month` window as authoritative
-  and cross-checks the duplicate.
+  `vibe_budget`. The adapter treats the first `month` window as authoritative,
+  cross-checks the duplicate, and uses the reported `usage_percentage` for
+  usage and remaining quota (the raw `used`/`amount` pair is validated but
+  never replaces the reported percentage).
 - `spending_limits.json` — shape of `GET /v1/billing/spending-limits/me`:
   owner `user.limits` and `api_keys[].limits` (identifiers are all-zero
   placeholders), filtered by the adapter to API-applicable products, with

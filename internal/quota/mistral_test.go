@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -295,11 +296,11 @@ func TestMistralBudgetWindowDecodes(t *testing.T) {
 	if w.Name != mistralBudgetWindowName {
 		t.Fatalf("window name=%q want adapter-fixed %q", w.Name, mistralBudgetWindowName)
 	}
-	if w.Used == nil || *w.Used != 42.5 || w.Limit == nil || *w.Limit != 100 {
-		t.Fatalf("used/limit = %v/%v want 42.5/100", w.Used, w.Limit)
+	if w.Used != nil || w.Limit == nil || *w.Limit != 100 {
+		t.Fatalf("used=%v/limit=%v want Used unset with Limit 100 (reported percentage drives)", w.Used, w.Limit)
 	}
 	if w.UsagePercent == nil || *w.UsagePercent != 42.5 {
-		t.Fatalf("usage percent=%v want 42.5 consistent with used/limit", w.UsagePercent)
+		t.Fatalf("usage percent=%v want the reported 42.5", w.UsagePercent)
 	}
 	if w.Period != nil {
 		t.Fatal("calendar month window must never carry an invented Period")
@@ -444,6 +445,77 @@ func TestMistralGenericSignalIntegration(t *testing.T) {
 		t.Fatalf("fallback=%v want the budget reset as earliest-future fallback", fallback)
 	}
 	_ = asOf
+}
+
+// TestMistralReportedPercentageDrivesUsage covers the reported
+// usage_percentage precedence: the month window's reported percentage wins
+// over the used/amount arithmetic, the top-level summary percentage is the
+// fallback when the window reports none, and 100% reported exhausts the
+// budget regardless of the raw-amount ratio.
+func TestMistralReportedPercentageDrivesUsage(t *testing.T) {
+	cases := []struct {
+		name        string
+		budgetBody  string
+		wantPercent float64
+		wantUsedSet bool
+		wantAvail   QuotaAvailability
+	}{
+		{
+			name: "reported percentage wins over used/amount ratio",
+			// used 1.87 of 30 would be ~6.2%; the reported 42.5% must win.
+			budgetBody:  `{"api_budget":{"initial_budget":30,"usage_percentage":42.5,"reset_at":"` + mistralTestResetAt + `","windows":[{"name":"month","amount":30,"used":1.87,"usage_percentage":42.5,"resets_at":"` + mistralTestResetAt + `"}]}}`,
+			wantPercent: 42.5,
+			wantAvail:   QuotaAvailable,
+		},
+		{
+			name: "top-level summary percentage is the fallback",
+			budgetBody:  `{"api_budget":{"initial_budget":30,"usage_percentage":12.5,"reset_at":"` + mistralTestResetAt + `","windows":[{"name":"month","amount":30,"used":1.87,"resets_at":"` + mistralTestResetAt + `"}]}}`,
+			wantPercent: 12.5,
+			wantAvail:   QuotaAvailable,
+		},
+		{
+			name: "arithmetic fallback when no percentage is reported anywhere",
+			budgetBody:  `{"api_budget":{"initial_budget":30,"reset_at":"` + mistralTestResetAt + `","windows":[{"name":"month","amount":30,"used":1.87,"resets_at":"` + mistralTestResetAt + `"}]}}`,
+			wantPercent: 1.87 / 30 * 100,
+			wantUsedSet: true,
+			wantAvail:   QuotaAvailable,
+		},
+		{
+			name: "100% reported exhausts regardless of used/amount ratio",
+			budgetBody:  `{"api_budget":{"initial_budget":30,"usage_percentage":100,"reset_at":"` + mistralTestResetAt + `","windows":[{"name":"month","amount":30,"used":1.87,"usage_percentage":100,"resets_at":"` + mistralTestResetAt + `"}]}}`,
+			wantPercent: 100,
+			wantAvail:   QuotaUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doer := mistralStub()
+			doer.bodies["/v1/billing/budget"] = []byte(tc.budgetBody)
+			src, _ := mistralTestSource(t, doer)
+			snap, err := src.Fetch(context.Background())
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			w := mistralFindWindow(snap.Windows, mistralBudgetWindowName)
+			if w == nil {
+				t.Fatal("missing budget window")
+			}
+			if (w.Used != nil) != tc.wantUsedSet {
+				t.Fatalf("used=%v want set=%v (reported percentage leaves Used unset)", w.Used, tc.wantUsedSet)
+			}
+			if w.UsagePercent == nil || math.Abs(*w.UsagePercent-tc.wantPercent) > 1e-9 {
+				t.Fatalf("usage percent=%v want %v", w.UsagePercent, tc.wantPercent)
+			}
+			// Remaining must be the complement of the reported percentage.
+			rem := w.Remaining()
+			if rem == nil || math.Abs(*rem-(100-tc.wantPercent)/100) > 1e-9 {
+				t.Fatalf("remaining=%v want %v", rem, (100-tc.wantPercent)/100)
+			}
+			if snap.Availability != tc.wantAvail {
+				t.Fatalf("availability=%s want %s", snap.Availability, tc.wantAvail)
+			}
+		})
+	}
 }
 
 // --- Availability and conditions -------------------------------------------
