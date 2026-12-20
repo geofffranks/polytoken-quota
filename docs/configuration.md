@@ -46,6 +46,9 @@ providers:
   codex:
     quota:
       adapter: codex
+  mistral:
+    quota:
+      adapter: mistral
   team-llm: {}
 global:
   root: /home/user/.config/polytoken
@@ -76,7 +79,9 @@ retained in their authored positions.
   `routing disable`/`enable` overrides it.
 - `providers.<id>.quota` optionally attaches quota polling. Unlike legacy
   mode, the quota block must name its adapter explicitly with `quota.adapter`
-  (one of the built-in adapter names). The Anthropic rules carry over:
+  (one of the built-in adapter names, **including `mistral`**, which is
+  selectable only here — never as a legacy mapping key). The Anthropic rules
+  carry over:
   `adapter: anthropic` requires `monthly_budget_usd` unless
   `mode: subscription` is set, and `adapter: anthropic-subscription` is always
   subscription mode (no budget, no `mode` key).
@@ -164,6 +169,11 @@ block, the key must also name a built-in quota adapter:
 | `anthropic` | Anthropic Admin API spend against `monthly_budget_usd` |
 | `neuralwatt` | Neuralwatt Cloud quota endpoint |
 | `opencode-go` | OpenCode Go usage-window polling (`OPENCODE_GO_API_KEY`, else OpenCode's `auth.json`) |
+
+This list is the **legacy** adapter set. The `mistral` adapter exists only in
+provider-only mode: a legacy mapping key `mistral` is NOT an adapter, keeps
+its pre-`mistral` behavior byte-for-byte (omitted `quota` stays unconfigured;
+any explicit `quota` block is rejected), and never auto-defaults.
 
 A quota block under any other key is rejected at load with the valid names.
 Supported non-Anthropic mappings may omit `quota` or use `quota: {}`; both forms

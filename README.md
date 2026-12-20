@@ -164,6 +164,52 @@ Not synthesized: the endpoint exposes no dollar amounts and no per-model breakdo
 
 The endpoint contract is derived from OpenCode's first-party open-source console code and is **not officially documented**, so its evidence is reviewed quarterly rather than annually. If OpenCode changes or withdraws the route, the adapter fails closed instead of reporting a stale or invented allowance.
 
+### Mistral adapter
+
+The `mistral` adapter polls Mistral's read-only **Beta Billing** endpoints for the
+standard Studio/API key family with the transient `MISTRAL_API_KEY` credential
+(`Authorization: Bearer`):
+
+- `GET https://api.mistral.ai/v1/billing/budget` — the included API budget
+  (`api_budget`), published as a single `budget-month` window from the budget's
+  `month` window (`used`/`amount`, with `usage_percentage` kept consistent so
+  remaining and availability always agree). The top-level month summary is a
+  cross-checked duplicate; conflicting duplicates fail the section closed.
+  `vibe_budget` is ignored.
+- `GET https://api.mistral.ai/v1/billing/spending-limits/me` — the owner's and
+  current key's spending limits, filtered to API-applicable products, plus the
+  shared-limit `blocked.api` state.
+
+Both endpoints are always attempted independently: one failing yields a
+**partial** snapshot from the other (which replaces last-good state), both
+failing preserves last-good state, and either endpoint's non-2xx maps to a
+sanitized status-only diagnostic (401/403 authentication, 429 rate limited).
+
+The provider is gated off when the key is blocked (`blocked.api`), when any
+API-applicable spending limit is reached (fixed non-resetting limits included,
+and `used > amount` treated as reached), or when the included budget is at or
+beyond 100% — **regardless of PAYG state**. Known blind spot: with
+`payg_enabled: true`, pay-as-you-go credit spend and the monthly overage cap
+are not exposed by these endpoints, so routing stops conservatively at the
+budget cliff until the published reset instead of tracking prepaid credit.
+Calendar month/year window lengths are never invented: budget and month/year
+limits carry no cycle period, so they never drive the pace signal and can
+only serve as the earliest-future-reset fallback; well-defined limits
+(minute/hour/day/week × `period_count`) publish real periods and participate
+normally.
+
+Both Beta contracts are mandatory evidence, reviewed quarterly with synthetic
+fixtures under `contract/testdata/quota/mistral/`; doctor, polling, release
+validation, and the CI completeness guard all require both records. Provider
+strings (window names, blocked reasons/messages, key/limit/group IDs) are
+never persisted.
+
+`mistral` is **provider-only only**: it is selected with an explicit
+`quota.adapter: mistral` under a provider-only enrollment (see
+`docs/configuration.md`). A legacy mapping literally named `mistral` behaves
+exactly as before — omitted `quota` stays unconfigured, and any explicit
+`quota` block is rejected with the unchanged legacy diagnostic.
+
 ### Anthropic adapters
 
 The default `anthropic` API mode is for pay-as-you-go Anthropic **API** accounts.
