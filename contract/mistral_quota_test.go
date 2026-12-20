@@ -145,8 +145,8 @@ func TestMistralContractFixtures(t *testing.T) {
 	if rem := budget.Remaining(); rem == nil || math.Abs(*rem-0.575) > 1e-9 {
 		t.Fatalf("budget remaining = %v, want 0.575 (complement of the reported percentage)", rem)
 	}
-	if budget.Period != nil {
-		t.Fatal("calendar month window must not carry an invented Period")
+	if budget.Period == nil || *budget.Period != 31*24*time.Hour {
+		t.Fatalf("budget period = %v, want the assumed month (31 days to 2027-01-01)", budget.Period)
 	}
 	if budget.ResetAt == nil || !budget.ResetAt.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("budget reset = %v", budget.ResetAt)
@@ -171,10 +171,11 @@ func TestMistralContractFixtures(t *testing.T) {
 		t.Fatalf("week limit period = %v, want 14d", week.Period)
 	}
 
-	// The generic reset anchor prefers the longest qualifying period.
+	// The generic reset anchor prefers the longest qualifying period: the
+	// budget's assumed 31-day month now outranks the 14-day limit.
 	anchor := snap.NextResetAt()
-	if anchor == nil || !anchor.Equal(time.Date(2027, 1, 3, 0, 0, 0, 0, time.UTC)) {
-		t.Fatalf("reset anchor = %v, want the 14-day limit reset", anchor)
+	if anchor == nil || !anchor.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("reset anchor = %v, want the budget month reset", anchor)
 	}
 }
 
