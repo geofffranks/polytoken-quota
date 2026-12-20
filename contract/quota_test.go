@@ -291,17 +291,14 @@ func configuredProviders() []string {
 }
 
 // buildReleaseRegistry returns an EvidenceRegistry populated with production
-// adapter evidence. Every provider adapter registers its sanitized contract
-// evidence here so the release gate recognizes it as fresh.
+// adapter evidence. It delegates to quota.RegisterBuiltInEvidence so the
+// contract suite tests the production registry itself — every adapter's full
+// contract set, including codex's reset-credit contract and both Mistral Beta
+// Billing contracts — instead of a hand-maintained mirror of adapter
+// factories.
 func buildReleaseRegistry() *quota.EvidenceRegistry {
 	reg := quota.NewEvidenceRegistry()
-	reg.Register(quota.CodexUsageEvidence(time.Now()))
-	reg.Register(quota.CodexResetCreditsEvidence(time.Now()))
-	reg.Register(quota.ZaiEvidence(time.Now()))
-	reg.Register(quota.AnthropicEvidence(time.Now()))
-	reg.Register(quota.AnthropicSubscriptionEvidence(time.Now()))
-	reg.Register(quota.NeuralwattEvidence(time.Now()))
-	reg.Register(quota.OpenCodeGoEvidence(time.Now()))
+	quota.RegisterBuiltInEvidence(reg, time.Now())
 	return reg
 }
 
@@ -431,17 +428,15 @@ func TestReleaseEvidenceGate(t *testing.T) {
 func TestBuiltInReleaseEvidenceIsCompleteNow(t *testing.T) {
 	reg := buildReleaseRegistry()
 	now := time.Now()
+	// Release-required contracts come from the adapter metadata itself, so a
+	// new mandatory contract (mistral's spending limits) cannot silently
+	// escape the guard: doctor, polling, release validation, and this CI
+	// guard all consume the same declarations.
 	for _, def := range quota.AdapterDefinitions() {
-		if def.Name == "codex" {
-			for _, contractID := range []string{quota.CodexUsageContract, quota.CodexResetCreditsContract} {
-				if got := reg.StatusContract(def.Name, contractID, now); got.State != quota.EvidenceFresh {
-					t.Errorf("adapter %s/%s evidence is %s at %s: %s", def.Name, contractID, got.State, now.Format("2006-01-02"), got.Reason)
-				}
+		for _, contract := range def.ReleaseContracts() {
+			if got := reg.StatusContract(def.Name, contract.ContractID, now); got.State != quota.EvidenceFresh {
+				t.Errorf("adapter %s/%s evidence is %s at %s: %s", def.Name, contract.ContractID, got.State, now.Format("2006-01-02"), got.Reason)
 			}
-			continue
-		}
-		if got := reg.StatusContract(def.Name, "", now); got.State != quota.EvidenceFresh {
-			t.Errorf("adapter %s evidence is %s at %s: %s", def.Name, got.State, now.Format("2006-01-02"), got.Reason)
 		}
 	}
 }
