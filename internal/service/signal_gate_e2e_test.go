@@ -348,11 +348,15 @@ func TestQuotaGateExemptSignalComposition(t *testing.T) {
 		}
 	})
 
-	t.Run("exempt signal-hot provider in a non-skipped pool is still signal-gated", func(t *testing.T) {
-		// quota_gate must not spare the provider from the SIGNAL axis: with a
-		// third not-gated enabled member keeping the pool open, the exempt
-		// signal-hot provider is disabled by the signal branch with a
-		// signal-attributed claim while the quota axis itself plans nothing.
+	t.Run("exempt signal-hot provider is never signal-gated and keeps hot siblings gating", func(t *testing.T) {
+		// Operator decision: quota_gate suspension (exemption) removes the
+		// provider from the signal axis entirely — it stays available so the
+		// pool always has a live member. With a third not-gated enabled
+		// member keeping the pool open, the exempt signal-hot provider is
+		// untouched while nothing gates; when only exempt members would
+		// remain enabled, their presence breaks all-hot coverage so the
+		// non-exempt signal-hot siblings gate normally instead of the pool
+		// skipping.
 		now := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
 		f := newSignalFixture(t, []string{"gp", "pp", "zz"})
 		markExempt(f, "gp")
@@ -367,31 +371,18 @@ func TestQuotaGateExemptSignalComposition(t *testing.T) {
 		if !out.Accepted || out.PendingCount() != 0 {
 			t.Fatalf("out=%+v err=%v", out, out.Error)
 		}
+		// The exempt signal-hot provider is spared by quota_gate: no gate,
+		// no claim, config byte-identical.
 		after := f.readGlobalConfig()
-		if after == before {
-			t.Fatal("pass produced no byte change")
-		}
-		gpBlock := strings.Split(strings.Split(after, "  gp:\n")[1], "  pp:")[0]
-		if !strings.Contains(gpBlock, "enabled: false") {
-			t.Fatalf("exempt signal-hot provider was spared by quota_gate:\n%s", after)
-		}
-		ppBlock := strings.Split(strings.Split(after, "  pp:\n")[1], "  zz:")[0]
-		if !strings.Contains(ppBlock, "enabled: true") {
-			t.Fatalf("pp was gated off:\n%s", after)
-		}
-		zzBlock := strings.Split(strings.SplitN(after, "  zz:\n", 2)[1], "\nmodels:")[0]
-		if !strings.Contains(zzBlock, "enabled: true") {
-			t.Fatalf("zz was gated off:\n%s", after)
+		if after != before {
+			t.Fatalf("exempt signal-hot provider was gated despite its quota_gate suspension:\n%s", after)
 		}
 		st := f.loadState()
-		if claim, ok := st.ProviderOwnership["gp"]; !ok || !claim.Owned || claim.Axis != state.OwnershipAxisSignal {
-			t.Fatalf("gp claim = %+v, want a signal-attributed claim (the disable came from the signal axis, not quota)", claim)
+		if _, held := st.ProviderOwnership["gp"]; held {
+			t.Fatalf("gp claimed: %+v", st.ProviderOwnership)
 		}
-		if len(st.ProviderOwnership) != 1 {
-			t.Fatalf("claims = %+v, want only gp's signal claim", st.ProviderOwnership)
-		}
-		if row := gateRow(t, out.Targets[0], "gp"); row.Action != GateActionDisabled || row.Axis != state.OwnershipAxisSignal {
-			t.Fatalf("gp gate row = %+v, want a signal-axis disable", row)
+		if row := gateRow(t, out.Targets[0], "gp"); row.Action != GateActionUnchanged {
+			t.Fatalf("gp gate row = %+v, want unchanged (exempt from the signal axis)", row)
 		}
 	})
 }

@@ -270,9 +270,12 @@ What it changes, and what it deliberately does not:
   ends with `; quota gating suspended`), and `doctor` emits a
   `quota-gate-suspended` info finding. `check` names the provider out of quota
   with gating suspended.
-- **The signal axis is separate.** `signal_gate` and `keep_enabled` are
-  unaffected in both directions: an exempt provider can still be signal-gated,
-  and the all-hot pool escape hatch keeps counting an exempt member as enabled.
+- **The signal axis respects the suspension.** `signal_gate` and `keep_enabled`
+  are unaffected in both directions, with one deliberate carve-out (operator
+  decision): a quota-gate-exempt provider is never signal-gated itself — its
+  suspension promises it stays enabled — and its presence in a balance pool
+  breaks the all-hot escape hatch, so signal-hot siblings gate normally
+  instead of the whole pool skipping while the exempt member stays available.
 - **Ranking and `select` are unaffected.** An exempt out-of-quota provider is
   never ranked for reordering and never appears in `select` recommendations —
   it stays enabled-but-last in provider-only mode and in the reserve partition
