@@ -202,7 +202,9 @@ Both Beta contracts are mandatory evidence, reviewed quarterly with synthetic
 fixtures under `contract/testdata/quota/mistral/`; doctor, polling, release
 validation, and the CI completeness guard all require both records. Provider
 strings (window names, blocked reasons/messages, key/limit/group IDs) are
-never persisted.
+never persisted. Malformed section data fails closed: a present budget amount
+must be finite and non-negative, and a well-defined limit window whose
+`period` × `period_count` exceeds one year is rejected rather than converted.
 
 `mistral` is **provider-only only**: it is selected with an explicit
 `quota.adapter: mistral` under a provider-only enrollment (see
