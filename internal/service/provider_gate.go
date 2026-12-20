@@ -514,8 +514,11 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 		// The signal axis engages only on fresh at-or-below-threshold evidence
 		// that the pool rule did not suppress this pass, and never on a
 		// keep_enabled provider: the operator has marked it spared from
-		// automatic disabling (its recovery enable path is unaffected).
-		gated := gateEnabled && verdict.Gated && !pool.SkipSignal[id] && !desired.Providers[policy.MappingID(id)].KeepEnabled
+		// automatic disabling (its recovery enable path is unaffected). A
+		// quota-gate-exempt provider is likewise never signal-gated: the
+		// exemption promises it stays enabled, and its presence in the pool
+		// breaks all-hot coverage so signal-hot siblings gate normally.
+		gated := gateEnabled && verdict.Gated && !exempt[id] && !pool.SkipSignal[id] && !desired.Providers[policy.MappingID(id)].KeepEnabled
 
 		summary := ProviderGateSummary{Provider: id}
 		if verdict.Signal != nil {

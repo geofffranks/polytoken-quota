@@ -210,8 +210,14 @@ func durableGateApplies(mode state.Mode, exempt bool) bool {
 // gates this pass. Every signal-held claim in a skipped pool is released
 // unless another axis still gates it.
 //
-// The quota-gate exemption set (members declaring
-// `quota_gate: {enabled: false}`, per reconcile.QuotaGateExempt) must reach
+// Operator decision (quota-gate suspension carve-out): a quota-gate-exempt
+// member (declaring `quota_gate: {enabled: false}`) never joins the proposed
+// signal-gate set — its suspension promises it stays enabled — and its
+// presence as an otherwise-enabled member breaks all-hot coverage, so
+// signal-hot siblings gate normally instead of the whole pool skipping while
+// the exempt member remains available.
+//
+// The quota-gate exemption set (per reconcile.QuotaGateExempt) must reach
 // both coupled uses without distorting the rule's premises:
 //
 //   - Coverage: an exempt member counts as otherwise-enabled whenever the
@@ -250,7 +256,10 @@ func signalPoolRule(desired policy.Desired, verdicts map[string]routing.SignalGa
 	for _, g := range pools {
 		gated := make(map[string]bool)
 		for _, id := range members[g] {
-			if v, ok := verdicts[id]; ok && v.Gated {
+			if v, ok := verdicts[id]; ok && v.Gated && !exempt[id] {
+				// A quota-gate-exempt member never joins the proposed
+				// signal-gate set: its quota_gate suspension promises it
+				// stays enabled, so it cannot be part of an all-hot gate.
 				gated[id] = true
 			}
 		}
