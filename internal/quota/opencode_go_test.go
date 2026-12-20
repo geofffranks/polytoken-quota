@@ -50,7 +50,7 @@ func TestOpenCodeGoKnownAdapterContract(t *testing.T) {
 	if !ok {
 		t.Fatal("AdapterDefinitionFor(opencode-go) not found")
 	}
-	if def.Evidence == nil || def.New == nil {
+	if len(def.Contracts) == 0 || def.New == nil {
 		t.Fatalf("definition=%+v", def)
 	}
 	src := def.New("m", &BoundedClient{}, nil, 0, nil, opencodeGoTestNow)
