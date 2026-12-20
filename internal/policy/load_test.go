@@ -588,6 +588,51 @@ providers:
 	}
 }
 
+// TestLoadLegacyMistralStaysUnchanged pins the mandatory legacy guard: the
+// provider-only-only mistral adapter must not change a legacy mapping
+// literally named mistral in any way. An omitted quota section stays
+// unconfigured (never auto-polled); any explicit quota block — including an
+// empty {} — is rejected with the exact pre-mistral diagnostic and the frozen
+// legacy adapter list (mistral absent).
+func TestLoadLegacyMistralStaysUnchanged(t *testing.T) {
+	const wantReject = `policy: mapping "mistral": the provider key selects the quota adapter and must be one of: anthropic, anthropic-subscription, codex, neuralwatt, opencode-go, zai`
+
+	t.Run("omitted quota stays unconfigured", func(t *testing.T) {
+		yaml := `version: 1
+providers:
+  mistral:
+    models: [mistral/model]
+`
+		d, err := Load(writeTemp(t, yaml))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if d.Providers["mistral"].Quota != nil {
+			t.Fatalf("legacy mistral gained quota config: %+v", d.Providers["mistral"].Quota)
+		}
+	})
+
+	for _, tc := range []struct{ name, quota string }{
+		{"empty block rejected", `    quota: {}`},
+		{"populated block rejected", "    quota:\n      freshness_ttl: 15m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := `version: 1
+providers:
+  mistral:
+    models: [mistral/model]
+` + tc.quota + "\n"
+			_, err := Load(writeTemp(t, yaml))
+			if err == nil {
+				t.Fatal("expected rejection, got nil")
+			}
+			if err.Error() != wantReject {
+				t.Fatalf("error=%q want exactly %q", err.Error(), wantReject)
+			}
+		})
+	}
+}
+
 // TestLoadQuotaUnknownKeyWithoutQuotaBlock proves a mapping without a quota
 // block may use any key: only quota-participating mappings must name an
 // adapter.

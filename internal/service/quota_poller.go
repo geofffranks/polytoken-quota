@@ -137,14 +137,14 @@ func (u unsupportedSource) Fetch(context.Context) (quota.QuotaSnapshot, error) {
 
 // NewQuotaPoller returns the production QuotaPoller backed by real provider
 // adapters sharing a real bounded client, the default credential resolver, and
-// the release-owned reviewed evidence registry.
+// the release-owned reviewed evidence registry. RegisterBuiltInEvidence adds
+// every adapter's full contract set — including codex's reset-credit contract
+// and both Mistral Beta Billing contracts — so doctor support, polling,
+// release validation, and the CI completeness guard share one registry.
 func NewQuotaPoller() QuotaPoller {
 	evidence := quota.NewEvidenceRegistry()
 	now := time.Now()
 	quota.RegisterBuiltInEvidence(evidence, now)
-	// Codex reset-credit inventory is an additional contract, not a separate
-	// adapter, so it remains registered alongside the built-in adapter registry.
-	evidence.Register(quota.CodexResetCreditsEvidence(now))
 	return &QuotaPollerImpl{
 		Client:      &quota.BoundedClient{},
 		Credentials: quota.DefaultCredentialResolver(),

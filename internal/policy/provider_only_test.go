@@ -289,6 +289,8 @@ global:
 		{name: "empty adapter", quota: "      adapter: \"\"", wantErr: "requires an explicit adapter"},
 		{name: "unknown adapter", quota: "      adapter: not-an-adapter", wantErr: "unknown quota adapter"},
 		{name: "codex adapter", quota: "      adapter: codex"},
+		// The provider-only-only adapter is accepted here — and only here.
+		{name: "mistral adapter", quota: "      adapter: mistral"},
 		{
 			name: "anthropic api requires budget",
 			quota: `      adapter: anthropic

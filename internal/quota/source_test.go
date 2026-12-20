@@ -19,13 +19,18 @@ import (
 
 func TestBuiltInAdapterRegistry(t *testing.T) {
 	definitions := AdapterDefinitions()
-	want := []string{"anthropic", "anthropic-subscription", "codex", "neuralwatt", "opencode-go", "zai"}
+	want := []string{"anthropic", "anthropic-subscription", "codex", "mistral", "neuralwatt", "opencode-go", "zai"}
 	if len(definitions) != len(want) {
 		t.Fatalf("definitions=%d want %d", len(definitions), len(want))
 	}
 	for i, name := range want {
-		if definitions[i].Name != name || definitions[i].Evidence == nil || definitions[i].New == nil {
+		if definitions[i].Name != name || len(definitions[i].Contracts) == 0 || definitions[i].New == nil {
 			t.Fatalf("definition[%d]=%+v", i, definitions[i])
+		}
+		for _, contract := range definitions[i].Contracts {
+			if contract.Evidence == nil {
+				t.Fatalf("definition %s has a contract without evidence: %+v", name, contract)
+			}
 		}
 		got, ok := AdapterDefinitionFor(name)
 		if !ok || got.Name != name || !KnownAdapter(name) {
@@ -37,6 +42,29 @@ func TestBuiltInAdapterRegistry(t *testing.T) {
 	}
 }
 
+// TestLegacyAdapterSeamFreezesLegacySet pins the legacy-specific adapter seam:
+// mistral joins the full registry (provider-only selection and diagnostics)
+// but is excluded from the legacy predicate and diagnostic list, so a legacy
+// adapter-keyed file keeps its pre-mistral outcomes byte-for-byte.
+func TestLegacyAdapterSeamFreezesLegacySet(t *testing.T) {
+	legacy := LegacyAdapterNames()
+	want := []string{"anthropic", "anthropic-subscription", "codex", "neuralwatt", "opencode-go", "zai"}
+	if strings.Join(legacy, ",") != strings.Join(want, ",") {
+		t.Fatalf("legacy adapter names=%v want %v", legacy, want)
+	}
+	for _, name := range want {
+		if !KnownLegacyAdapter(name) {
+			t.Fatalf("legacy adapter %q not legacy-known", name)
+		}
+	}
+	if KnownLegacyAdapter("mistral") {
+		t.Fatal("provider-only-only mistral must not be legacy-selectable")
+	}
+	if !KnownAdapter("mistral") || !KnownLegacyAdapter("codex") {
+		t.Fatal("full registry must include mistral while keeping legacy adapters")
+	}
+}
+
 // TestBuiltInAdapterEvidenceDoesNotRenewOnConstruction verifies that every
 // built-in adapter returns release-owned fixed dates — the `now` parameter must
 // not slide evidence metadata forward. ReviewBy is descriptive and does not
@@ -44,15 +72,17 @@ func TestBuiltInAdapterRegistry(t *testing.T) {
 func TestBuiltInAdapterEvidenceDoesNotRenewOnConstruction(t *testing.T) {
 	for _, def := range AdapterDefinitions() {
 		t.Run(def.Name, func(t *testing.T) {
-			early := def.Evidence(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-			late := def.Evidence(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
-			if !early.RecordedAt.Equal(late.RecordedAt) || !early.ReviewBy.Equal(late.ReviewBy) {
-				t.Fatalf("%s evidence dates changed with now: early=%+v late=%+v", def.Name, early, late)
-			}
-			// ReviewBy remains descriptive metadata even after the recorded date.
-			status := EvaluateEvidence(&late, late.ReviewBy.AddDate(100, 0, 0))
-			if status.State != EvidenceFresh {
-				t.Fatalf("%s evidence should remain complete after ReviewBy: state=%s", def.Name, status.State)
+			for i, contract := range def.Contracts {
+				early := contract.Evidence(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+				late := contract.Evidence(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+				if !early.RecordedAt.Equal(late.RecordedAt) || !early.ReviewBy.Equal(late.ReviewBy) {
+					t.Fatalf("%s contract %d evidence dates changed with now: early=%+v late=%+v", def.Name, i, early, late)
+				}
+				// ReviewBy remains descriptive metadata even after the recorded date.
+				status := EvaluateEvidence(&late, late.ReviewBy.AddDate(100, 0, 0))
+				if status.State != EvidenceFresh {
+					t.Fatalf("%s contract %d evidence should remain complete after ReviewBy: state=%s", def.Name, i, status.State)
+				}
 			}
 		})
 	}

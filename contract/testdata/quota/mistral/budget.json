@@ -1,0 +1,25 @@
+{
+  "api_budget": {
+    "initial_budget": 100,
+    "usage_percentage": 42.5,
+    "currency": "EUR",
+    "reset_at": "2027-01-01T00:00:00Z",
+    "payg_enabled": false,
+    "windows": [
+      {
+        "name": "month",
+        "counts_for": "customer",
+        "amount": 100,
+        "used": 42.5,
+        "usage_percentage": 42.5,
+        "resets_at": "2027-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "vibe_budget": {
+    "initial_budget": 50,
+    "usage_percentage": 10,
+    "currency": "EUR",
+    "reset_at": "2027-01-01T00:00:00Z"
+  }
+}

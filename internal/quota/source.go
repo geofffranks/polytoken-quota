@@ -268,40 +268,111 @@ func (r *Registry) All() []QuotaSource {
 	return out
 }
 
+// AdapterContract describes one endpoint contract and the views that require
+// it. Support and release requirements are deliberately separate: an optional
+// polling enrichment can still be mandatory for release validation.
+type AdapterContract struct {
+	ContractID      string
+	Evidence        func(time.Time) Evidence
+	SupportRequired bool
+	ReleaseRequired bool
+}
+
 // AdapterDefinition describes one built-in quota adapter. Keeping the name,
-// source factory, and evidence factory together prevents runtime support checks,
-// polling, and evidence registration from maintaining separate provider lists.
+// source factory, and contract metadata together prevents runtime support
+// checks, polling, release validation, and evidence registration from
+// maintaining separate provider lists.
 type AdapterDefinition struct {
-	Name     string
-	Evidence func(time.Time) Evidence
-	New      func(string, *BoundedClient, CredentialResolver, float64, *EvidenceRegistry, time.Time) QuotaSource
+	Name string
+	// ProviderOnlyOnly marks adapters that must never enter legacy validation
+	// or legacy diagnostics: they are selectable only via an explicit
+	// provider-only quota.adapter. Legacy policy consults KnownLegacyAdapter /
+	// LegacyAdapterNames so its outcomes stay byte-identical when such
+	// adapters join the registry.
+	ProviderOnlyOnly bool
+	Contracts        []AdapterContract
+	New              func(string, *BoundedClient, CredentialResolver, float64, *EvidenceRegistry, time.Time) QuotaSource
+}
+
+// singleContract wraps an adapter's one endpoint contract with the default
+// requirements: mandatory for both runtime support and release validation.
+func singleContract(evidence func(time.Time) Evidence) []AdapterContract {
+	return []AdapterContract{{Evidence: evidence, SupportRequired: true, ReleaseRequired: true}}
+}
+
+// SupportContracts returns the contracts required before polling or doctor
+// support is granted, in adapter-declared order.
+func (d AdapterDefinition) SupportContracts() []AdapterContract {
+	return d.requiredContracts(false)
+}
+
+// ReleaseContracts returns the contracts required by release validation, in
+// adapter-declared order.
+func (d AdapterDefinition) ReleaseContracts() []AdapterContract {
+	return d.requiredContracts(true)
+}
+
+func (d AdapterDefinition) requiredContracts(release bool) []AdapterContract {
+	var contracts []AdapterContract
+	for _, contract := range d.Contracts {
+		if release && contract.ReleaseRequired || !release && contract.SupportRequired {
+			contracts = append(contracts, contract)
+		}
+	}
+	return contracts
+}
+
+// SupportFromAdapter evaluates every support-required contract for def. It
+// never registers or refreshes evidence; absent and incomplete records fail
+// closed with the registry's sanitized diagnostic.
+func SupportFromAdapter(def AdapterDefinition, reg *EvidenceRegistry, now time.Time) SupportStatus {
+	if reg == nil {
+		reg = NewEvidenceRegistry()
+	}
+	contracts := def.SupportContracts()
+	if len(contracts) == 0 {
+		return SupportStatus{Reason: "provider " + def.Name + " has no support contract metadata; record evidence before enabling"}
+	}
+	for _, contract := range contracts {
+		status := reg.StatusContract(def.Name, contract.ContractID, now)
+		if status.State != EvidenceFresh {
+			return SupportFromEvidence(status)
+		}
+	}
+	return SupportStatus{Supported: true}
 }
 
 var builtInAdapters = []AdapterDefinition{
 	{
-		Name:     codexProviderName,
-		Evidence: CodexUsageEvidence,
+		Name: codexProviderName,
+		Contracts: []AdapterContract{
+			// Usage is the only polling-support contract; the reset-credit
+			// inventory stays an optional runtime enrichment while remaining
+			// mandatory for release validation.
+			{ContractID: CodexUsageContract, Evidence: CodexUsageEvidence, SupportRequired: true, ReleaseRequired: true},
+			{ContractID: CodexResetCreditsContract, Evidence: CodexResetCreditsEvidence, ReleaseRequired: true},
+		},
 		New: func(id string, client *BoundedClient, creds CredentialResolver, budget float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
 			return NewCodexSource(id, client, creds, "", reg, now)
 		},
 	},
 	{
-		Name:     zaiProviderName,
-		Evidence: ZaiEvidence,
+		Name:      zaiProviderName,
+		Contracts: singleContract(ZaiEvidence),
 		New: func(id string, client *BoundedClient, creds CredentialResolver, budget float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
 			return NewZaiSource(id, client, creds, "", reg, now)
 		},
 	},
 	{
-		Name:     anthropicProviderName,
-		Evidence: AnthropicEvidence,
+		Name:      anthropicProviderName,
+		Contracts: singleContract(AnthropicEvidence),
 		New: func(id string, client *BoundedClient, creds CredentialResolver, budget float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
 			return NewAnthropicSource(id, client, creds, budget, reg, now)
 		},
 	},
 	{
-		Name:     anthropicSubscriptionName,
-		Evidence: AnthropicSubscriptionEvidence,
+		Name:      anthropicSubscriptionName,
+		Contracts: singleContract(AnthropicSubscriptionEvidence),
 		// The subscription source resolves its own Claude OAuth credentials
 		// (file/Keychain) rather than the poller's env-based resolver; the
 		// creds and budget parameters are deliberately unused.
@@ -310,19 +381,37 @@ var builtInAdapters = []AdapterDefinition{
 		},
 	},
 	{
-		Name:     neuralwattProviderName,
-		Evidence: NeuralwattEvidence,
+		Name:      neuralwattProviderName,
+		Contracts: singleContract(NeuralwattEvidence),
 		New: func(id string, client *BoundedClient, creds CredentialResolver, budget float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
 			return NewNeuralwattSource(id, client, creds, reg, now)
 		},
 	},
 	{
-		Name:     opencodeGoProviderName,
-		Evidence: OpenCodeGoEvidence,
+		Name:      opencodeGoProviderName,
+		Contracts: singleContract(OpenCodeGoEvidence),
 		// Percent-based quota needs no user budget; the budget parameter is deliberately unused,
 		// mirroring neuralwatt.
 		New: func(id string, client *BoundedClient, creds CredentialResolver, _ float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
 			return NewOpenCodeGoSource(id, client, creds, reg, now)
+		},
+	},
+	{
+		Name:             mistralProviderName,
+		ProviderOnlyOnly: true,
+		// Both Beta Billing contracts are mandatory everywhere: polling and
+		// doctor support, release validation, and the CI completeness guard
+		// each require both records. The budget contract is the adapter's
+		// registry default (empty contract id); spending limits is the named
+		// second contract.
+		Contracts: []AdapterContract{
+			{Evidence: MistralBudgetEvidence, SupportRequired: true, ReleaseRequired: true},
+			{ContractID: MistralSpendingLimitsContract, Evidence: MistralSpendingLimitsEvidence, SupportRequired: true, ReleaseRequired: true},
+		},
+		// Percent-and-currency quota needs no user budget; the budget
+		// parameter is deliberately unused.
+		New: func(id string, client *BoundedClient, creds CredentialResolver, _ float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
+			return NewMistralSource(id, client, creds, reg, now)
 		},
 	},
 }
@@ -351,6 +440,30 @@ func KnownAdapter(name string) bool {
 	return ok
 }
 
+// KnownLegacyAdapter reports whether name is a built-in adapter a legacy
+// (adapter-keyed) mapping may select. Provider-only-only adapters are
+// excluded: legacy validation and its diagnostics consult this predicate —
+// never the full registry — so a legacy file keeps its pre-mistral outcomes
+// byte-for-byte.
+func KnownLegacyAdapter(name string) bool {
+	def, ok := AdapterDefinitionFor(name)
+	return ok && !def.ProviderOnlyOnly
+}
+
+// LegacyAdapterNames returns the built-in adapter names legacy adapter-keyed
+// mappings may select, in stable name order. Provider-only-only adapters are
+// excluded so legacy rejection diagnostics stay frozen to the pre-mistral
+// adapter set.
+func LegacyAdapterNames() []string {
+	var names []string
+	for _, def := range AdapterDefinitions() {
+		if !def.ProviderOnlyOnly {
+			names = append(names, def.Name)
+		}
+	}
+	return names
+}
+
 // evidenceRecordedAt is the shared release-owned date when every built-in
 // adapter contract was last reviewed. It changes only when the contracts and
 // fixtures are re-reviewed; constructing a poller must not renew evidence
@@ -360,11 +473,16 @@ func evidenceRecordedAt() time.Time {
 	return time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC)
 }
 
-// RegisterBuiltInEvidence adds current built-in adapter evidence to reg. The
-// evidence factories return release-owned fixed dates; the now parameter is
-// accepted for signature compatibility but does not renew evidence.
+// RegisterBuiltInEvidence adds the union of every built-in adapter's contract
+// evidence to reg — both the support-required and the release-required records
+// per adapter, so doctor support, polling, release validation, and the CI
+// completeness guard cannot disagree about what is registered. The evidence
+// factories return release-owned fixed dates; the now parameter is accepted
+// for signature compatibility but does not renew evidence.
 func RegisterBuiltInEvidence(reg *EvidenceRegistry, now time.Time) {
 	for _, definition := range builtInAdapters {
-		reg.Register(definition.Evidence(now))
+		for _, contract := range definition.Contracts {
+			reg.Register(contract.Evidence(now))
+		}
 	}
 }

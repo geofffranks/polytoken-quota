@@ -218,9 +218,16 @@ func SupportFromEvidence(es EvidenceStatus) SupportStatus {
 func ValidateRelease(registry *EvidenceRegistry, configured []string, now time.Time) []EvidenceStatus {
 	var statuses []EvidenceStatus
 	for _, provider := range configured {
+		// Built-in adapters validate every release-required contract from the
+		// adapter metadata (codex: usage + reset credits; mistral: budget +
+		// spending limits); unknown providers keep the legacy single default
+		// contract view.
 		contracts := []string{""}
-		if provider == codexProviderName {
-			contracts = []string{CodexUsageContract, CodexResetCreditsContract}
+		if def, ok := AdapterDefinitionFor(provider); ok {
+			contracts = nil
+			for _, contract := range def.ReleaseContracts() {
+				contracts = append(contracts, contract.ContractID)
+			}
 		}
 		for _, contractID := range contracts {
 			status := registry.StatusContract(provider, contractID, now)

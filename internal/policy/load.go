@@ -100,7 +100,10 @@ func loadBytes(data []byte) (Desired, error) {
 		// Supported non-Anthropic mappings default into quota routing even when
 		// the quota section is omitted. Anthropic remains visible but unpollable
 		// without an explicit user budget, because no safe budget default exists.
-		if quota.KnownAdapter(string(id)) {
+		// Legacy adapter-keyed mappings consult the legacy-known predicate, not
+		// the full registry: provider-only-only adapters (mistral) must never
+		// start auto-defaulting or change legacy diagnostics.
+		if quota.KnownLegacyAdapter(string(id)) {
 			if id == "anthropic" && mw.Quota == nil {
 				// Leave Anthropic unpollable until the user supplies a budget.
 			} else if id == "anthropic" && mw.Quota != nil && !mw.Quota.hasAnyField() {
@@ -377,7 +380,10 @@ func (p *projectWire) UnmarshalYAML(value *yaml.Node) error {
 	return value.Decode(&p.targetWire)
 }
 
-// adapterNames lists the known quota adapter names for rejection diagnostics.
+// adapterNames lists every built-in quota adapter name for provider-only
+// rejection diagnostics. Legacy rejection diagnostics must NOT use this list:
+// they use quota.LegacyAdapterNames, which excludes provider-only-only
+// adapters so legacy error text stays byte-identical.
 func adapterNames() []string {
 	names := make([]string, 0, 4)
 	for _, def := range quota.AdapterDefinitions() {
@@ -1004,8 +1010,11 @@ func quotaFromWire(mappingID, explicitAdapter string, w *quotaWire) (*QuotaConfi
 		// (existing files never tighten). In provider-only mode the adapter is
 		// required and validated below.
 		adapter = mappingID
-		if !quota.KnownAdapter(adapter) {
-			return nil, fmt.Errorf("policy: mapping %q: the provider key selects the quota adapter and must be one of: %s", mappingID, strings.Join(adapterNames(), ", "))
+		if !quota.KnownLegacyAdapter(adapter) {
+			// Legacy diagnostics are frozen to the legacy-known adapter set:
+			// provider-only-only adapters never appear here, so legacy
+			// rejection text stays byte-identical across registry growth.
+			return nil, fmt.Errorf("policy: mapping %q: the provider key selects the quota adapter and must be one of: %s", mappingID, strings.Join(quota.LegacyAdapterNames(), ", "))
 		}
 	} else if !quota.KnownAdapter(explicitAdapter) {
 		return nil, fmt.Errorf("policy: provider %q: unknown quota adapter %q (want one of: %s)", mappingID, explicitAdapter, strings.Join(adapterNames(), ", "))
