@@ -302,9 +302,10 @@ type mistralLimits struct {
 // signal from either endpoint is SourceFailed.
 func (m *MistralSource) assemble(checkedAt time.Time, budget mistralBudget, budgetErr error, limits mistralLimits, limitsErr error) (QuotaSnapshot, error) {
 	if budgetErr != nil && limitsErr != nil {
-		// No usable signal from either endpoint: SourceFailed. The poller
-		// preserves the last-good snapshot for this mapping.
-		msg := budgetErr.Error()
+		// No usable signal from either endpoint: SourceFailed. Both sanitized
+		// section diagnostics are joined so durable attempt records show
+		// every failed endpoint, not just the first.
+		msg := budgetErr.Error() + "; " + limitsErr.Error()
 		return m.fail(msg), errors.New(msg)
 	}
 
@@ -444,10 +445,15 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 	}
 
 	w := QuotaWindow{Name: mistralBudgetWindowName}
-	if win.Amount != nil && *win.Amount > 0 {
+	if win.Amount != nil {
+		// A present amount must be finite and non-negative, mirroring the
+		// spending-limits parsing; anything else fails the section closed
+		// instead of silently falling back to the percent signal.
 		if !finiteNonNegative(*win.Amount) {
 			return mistralBudget{}, errors.New("mistral: api_budget has an invalid amount")
 		}
+	}
+	if win.Amount != nil && *win.Amount > 0 {
 		w.Limit = win.Amount
 		if win.Used != nil {
 			if !finiteNonNegative(*win.Used) {
@@ -553,9 +559,20 @@ func mistralLimitPeriod(l mistralLimitWire) (*time.Duration, error) {
 		}
 		count = *l.PeriodCount
 	}
+	if count*float64(unit) > float64(mistralMaxLimitPeriod) {
+		// A converted duration beyond any sane bound is provider nonsense;
+		// converting it would overflow time.Duration, so fail the section
+		// closed like any other malformed window definition.
+		return nil, errors.New("mistral: spending limit has an invalid period_count")
+	}
 	d := time.Duration(count * float64(unit))
 	return &d, nil
 }
+
+// mistralMaxLimitPeriod bounds well-defined limit windows at one year of
+// converted duration; real API-applicable windows (hours, days, weeks) sit
+// far below this.
+const mistralMaxLimitPeriod = 365 * 24 * time.Hour
 
 // parseMistralSpendingLimits decodes the caller-scoped spending-limits
 // section: the owner's user.limits (when present) and the current key's

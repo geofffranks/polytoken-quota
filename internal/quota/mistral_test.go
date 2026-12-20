@@ -165,6 +165,12 @@ func TestMistralFetchAttemptContract(t *testing.T) {
 				if err == nil || snap.Status != SourceFailed || snap.Availability != QuotaUnknown {
 					t.Fatalf("snapshot=%+v err=%v want failed/unknown", snap, err)
 				}
+				// Both sanitized section diagnostics must surface.
+				for _, want := range []string{"boom", "HTTP 503"} {
+					if !strings.Contains(snap.Error, want) {
+						t.Fatalf("failed snapshot error %q missing %q", snap.Error, want)
+					}
+				}
 				return
 			}
 			if err != nil {
@@ -571,6 +577,9 @@ func TestMistralMalformedPayloads(t *testing.T) {
 		{"budget used exceeds amount", func(d *mistralStubTransport) {
 			d.bodies["/v1/billing/budget"] = []byte(`{"api_budget":{"initial_budget":100,"usage_percentage":110,"windows":[{"name":"month","amount":100,"used":120}]}}`)
 		}},
+		{"budget negative amount", func(d *mistralStubTransport) {
+			d.bodies["/v1/billing/budget"] = []byte(`{"api_budget":{"initial_budget":-5,"usage_percentage":10,"reset_at":"` + mistralTestResetAt + `"}}`)
+		}},
 		{"duplicate month usage conflict", func(d *mistralStubTransport) {
 			d.bodies["/v1/billing/budget"] = []byte(`{"api_budget":{"initial_budget":100,"usage_percentage":10,"reset_at":"` + mistralTestResetAt + `","windows":[{"name":"month","amount":100,"used":1,"usage_percentage":99,"resets_at":"` + mistralTestResetAt + `"}]}}`)
 		}},
@@ -582,6 +591,9 @@ func TestMistralMalformedPayloads(t *testing.T) {
 		}},
 		{"limit invalid period_count", func(d *mistralStubTransport) {
 			d.bodies["/v1/billing/spending-limits/me"] = []byte(`{"user":{"limits":[{"amount":10,"period":"day","period_count":0,"product":"api","used":1}]},"blocked":{"api":null}}`)
+		}},
+		{"limit period_count overflow", func(d *mistralStubTransport) {
+			d.bodies["/v1/billing/spending-limits/me"] = []byte(`{"user":{"limits":[{"amount":10,"period":"week","period_count":100000000000,"product":"api","used":1}]},"blocked":{"api":null}}`)
 		}},
 		{"limits empty body", func(d *mistralStubTransport) {
 			d.bodies["/v1/billing/spending-limits/me"] = []byte(``)
