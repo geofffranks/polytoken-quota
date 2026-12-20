@@ -221,11 +221,13 @@ func (g QuotaGateConfig) IsDefault() bool {
 // FreshnessTTL 30m, BalanceGroup "default", Weight 1 when zero/empty.
 type QuotaConfig struct {
 	// Adapter is the quota adapter name ("codex" | "zai" | "anthropic" |
-	// "anthropic-subscription" | "neuralwatt" | "opencode-go").
-	// It is not user-configurable:
-	// Load derives it from the provider mapping key (and, for anthropic, the
-	// quota `mode` — `subscription` selects the anthropic-subscription
-	// adapter) and validates it is a known adapter.
+	// "anthropic-subscription" | "neuralwatt" | "opencode-go" | "mistral").
+	// In legacy mode it is derived from the provider mapping key (and, for
+	// anthropic, the quota `mode` — `subscription` selects the
+	// anthropic-subscription adapter) and validated against the legacy-known
+	// set, which excludes the provider-only-only mistral adapter. In
+	// provider-only mode it is the explicit quota.adapter value, validated
+	// against the full registry including mistral.
 	Adapter      string
 	FreshnessTTL time.Duration // default 30m when zero
 	BalanceGroup string        // default "default"
