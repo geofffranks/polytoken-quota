@@ -88,8 +88,12 @@ func buildDoctorQuotaProbes(in doctorQuotaInputs) ([]doctor.QuotaProbe, bool) {
 }
 
 // adapterSupport checks the evidence gate for a named adapter using the same
-// registry owned by the production poller. A nil registry is empty and therefore
-// fail-closed; this function never registers or refreshes evidence.
+// registry owned by the production poller. Required contracts come from the
+// adapter's own metadata, so an adapter with multiple mandatory contracts
+// (mistral: budget + spending limits) is unsupported unless every one of them
+// is fresh, while codex polling support stays usage-only. A nil registry is
+// empty and therefore fail-closed; this function never registers or refreshes
+// evidence.
 func adapterSupport(adapter string, now time.Time, reg *quota.EvidenceRegistry) quota.SupportStatus {
 	if adapter == "" {
 		return quota.SupportStatus{}
@@ -97,11 +101,12 @@ func adapterSupport(adapter string, now time.Time, reg *quota.EvidenceRegistry) 
 	if reg == nil {
 		reg = quota.NewEvidenceRegistry()
 	}
-	if !quota.KnownAdapter(adapter) {
+	def, ok := quota.AdapterDefinitionFor(adapter)
+	if !ok {
 		return quota.SupportStatus{
 			Supported: false,
 			Reason:    "unknown quota adapter " + adapter + "; record evidence before enabling",
 		}
 	}
-	return quota.SupportFromEvidence(reg.Status(adapter, now))
+	return quota.SupportFromAdapter(def, reg, now)
 }
