@@ -49,6 +49,16 @@ func TestMergedStatusCopiesResetCreditNestedData(t *testing.T) {
 	}
 }
 
+func TestMergedStatusRoundsMistralUsageOnlyForDisplay(t *testing.T) {
+	pct := 42.56789
+	snapshot := DiagnosticSnapshot{providers: []ProviderProjection{{
+		MappingID: "renamed", Adapter: "mistral", Windows: []QuotaWindowReport{{UsagePercent: &pct}},
+	}}, ranks: []RankEntryReport{{MappingID: "renamed"}}}
+	if got := *snapshot.MergedStatusView().Providers[0].Windows[0].UsagePercent; got != 42.6 || pct != 42.56789 {
+		t.Fatalf("displayed %g, underlying %g", got, pct)
+	}
+}
+
 func intRef(v int) *int { return &v }
 
 func TestMergedStatusAdditiveAttemptPollingAndPendingDetails(t *testing.T) {

@@ -8,6 +8,7 @@ package service
 // snapshot's fail-closed aggregation semantics for other consumers.
 
 import (
+	"math"
 	"time"
 
 	"github.com/geofffranks/polytoken-quota/internal/policy"
@@ -233,6 +234,14 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 		}
 		if len(provider.Windows) > 0 {
 			row.Windows = cloneWindows(provider.Windows)
+			if provider.Adapter == "mistral" {
+				for i, w := range row.Windows {
+					if w.UsagePercent != nil {
+						pct := math.Round(*w.UsagePercent*10) / 10
+						row.Windows[i].UsagePercent = &pct
+					}
+				}
+			}
 		}
 		row.NextResetAt = cloneTime(provider.NextResetAt)
 		report.Providers = append(report.Providers, row)
