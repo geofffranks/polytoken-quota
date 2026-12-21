@@ -543,13 +543,18 @@ JQ_STATUS_BODY="$JQ_HELPERS"'
       "===PROVIDERS===",
       (if ($ps|length) == 0 then "No providers are configured or projected.\(lit)" else empty end),
       (ordered($ps; $compat)[] | . as $p
+       | (($p.windows // []) + [
+           $p.daily_free_energy | objects
+           | select(isnum(.used_kwh) and .used_kwh >= 0 and isnum(.included_kwh) and .included_kwh > 0)
+           | {name: "Daily free energy", reset_at, usage_percent: (((.used_kwh / .included_kwh * 1000) | round) / 10)}
+         ]) as $display_windows
        | "---",
          ("\(($p.provider|title_safe)) — \(if $p.status == "available" then "Available" elif $p.status == "enabled" then "Enabled (quota unknown)" elif $p.status == "gated" then "Gated" elif $p.status == "unavailable" then "Unavailable" elif $p.status == "disabled" then "Disabled" else "Status unknown" end)\(if isnum($p.signal) and ($compat|not) then " · Pace " + fmtsig($p.signal) + (if usable($compat) then "" else " (not usable)" end) else "" end)\(if (reason|length) > 0 then " · " + reason else "" end)\(if (($p.condition // "")|safe) != "" and ($p.status == "unavailable" or $p.status == "gated") then " · " + ($p.condition|tostring) else "" end)" | provider_header),
-         (if (($p.windows // [])|length) == 0 then
+         (if ($display_windows|length) == 0 then
             "Quota: No data\(if $p.polling_status == "disabled" then " (polling disabled)" elif $p.polling_status == "unsupported" then " (polling unsupported)" elif $p.polling_status == null or $p.polling_status == "unknown" then " (polling status unknown)" else "" end)\(lit)",
              (if $p.adapter == "codex" then banked_resets($p; $r.as_of) else empty end)
           else empty end),
-         (($p.windows // []) | to_entries[]? | .key as $wi | .value as $w | window_pct($w) as $wp
+         ($display_windows | to_entries[]? | .key as $wi | .value as $w | window_pct($w) as $wp
           | (isnum($w.usage_percent) and isnum($w.used) and $w.used >= 0 and isnum($w.limit) and $w.limit > 0
               and ((($w.usage_percent) - (($w.used/$w.limit)*100))|fabs) > '$PCT_DIFF_LIMIT') as $conflict
           | "\(if $w.name == "subscription_kwh" then "Subscription" elif $w.name == "rolling" then "Rolling" elif $w.name == "session" then "Session" elif $w.name == "weekly" then "Weekly" elif $w.name == "daily" then "Daily" else ($w.name|title_safe) end) [\(if $wp.pct == null then ("unknown" + (" "*('$BAR_WIDTH'-7))) else bar($wp.pct) end)] \(if $wp.pct == null then "No data" else "\($wp.pct)% used" end)\(if $wp.pct != null and $wp.pct > 100 then " (over limit)" else "" end)\(reset_label($w.reset_at; $r.as_of) as $label | if $label != "" then " · " + $label else "" end)\(lit) font=Menlo",

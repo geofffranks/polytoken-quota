@@ -14,8 +14,6 @@ scripts/test-property-report.sh
 swiftbar/tests/run_tests.sh
 ```
 
-The SwiftBar fixture script's provider-order assertion uses GNU sed's basic-regex alternation. On macOS, put GNU sed on `PATH` as `sed` when running that script; the plugin itself does not acquire this test-only dependency.
-
 The workflow-policy script also cross-builds and packages release archives. Its packaging check requires GNU tar for deterministic timestamp options. It prefers `tar` on `PATH`, then checks the standard Homebrew GNU tar locations; if neither is available, install GNU tar and put it first on `PATH` rather than skipping or weakening the check.
 
 ## Property suites and budgets

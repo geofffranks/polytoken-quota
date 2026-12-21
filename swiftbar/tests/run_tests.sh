@@ -22,7 +22,7 @@ assert_lacks() { local text=$1; if printf '%s\n' "$OUT" | grep -qF -- "$text"; t
 assert_header() { local first wanted=$1; first=$(printf '%s\n' "$OUT" | head -n 1); case "$wanted" in *exclamationmark.triangle*|*color=orange*) wanted='​ | sfimage=gauge.medium sfcolor=orange dropdown=false' ;; *) wanted='​ | sfimage=gauge.medium dropdown=false' ;; esac; if [ "$first" = "$wanted" ]; then ok; else bad "header: $first (wanted $wanted)"; fi; }
 assert_order() {
   local actual
-  actual=$(printf '%s\n' "$OUT" | sed -n 's/^\([^ ]*\) — \(Available\|Enabled\|Gated\|Unavailable\|Disabled\).*/\1/p' | tr '\n' ' ')
+  actual=$(printf '%s\n' "$OUT" | sed -En 's/^([^ ]*) — (Available|Enabled|Gated|Unavailable|Disabled).*/\1/p' | tr '\n' ' ')
   if [ "$actual" = "$1 " ]; then ok; else bad "provider order: $actual (wanted $1)"; fi
 }
 assert_before() {
@@ -112,6 +112,12 @@ run_plugin() {
   [ "$RC" = 0 ] && [ -n "$OUT" ] && ok || bad "plugin exit=$RC or empty output"
   assert_layout
 }
+
+start_case daily_free_energy
+status_fixture "$(wrap_status "$(prov_base neuralwatt available 0.3 | "$JQ_ABS" '.daily_free_energy = {used_kwh:0.0421, included_kwh:0.15, reset_at:"2026-09-22T10:00:00Z"}')")"
+run_plugin
+assert_has 'Weekly ['
+assert_has 'Daily free energy [███░░░░░░░] 28.1% used · Resets in 1d 0h'
 
 # Native text color and fixed no-op actions must not depend on appearance input.
 for appearance in Light Dark '' 'Dark | href=https://invalid.example'; do
