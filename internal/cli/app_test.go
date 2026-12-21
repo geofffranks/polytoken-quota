@@ -198,6 +198,23 @@ func TestCommandTreeDiagnosticsRedesign(t *testing.T) {
 		}
 	})
 
+	t.Run("quota problems do not fail status but write errors do", func(t *testing.T) {
+		spy := newDepsSpy()
+		spy.StatusReportValue.Problem = true
+		for _, args := range [][]string{{"status"}, {"status", "--json"}} {
+			if code := Run(context.Background(), args, nil, io.Discard, io.Discard, spy.Dependencies()); code != ExitOK {
+				t.Fatalf("%v: exit=%d", args, code)
+			}
+			r, w := io.Pipe()
+			r.Close()
+			code := Run(context.Background(), args, nil, w, io.Discard, spy.Dependencies())
+			w.Close()
+			if code != ExitRejected {
+				t.Fatalf("%v with closed output: exit=%d", args, code)
+			}
+		}
+	})
+
 	t.Run("check dispatches as top-level", func(t *testing.T) {
 		spy := newDepsSpy()
 		code := Run(context.Background(), []string{"check"}, strings.NewReader(""), io.Discard, io.Discard, spy.Dependencies())
@@ -703,8 +720,8 @@ func TestExitCodeRouting(t *testing.T) {
 	if got := MutationExitCode(pending); got != ExitPending {
 		t.Fatalf("pending mutation=%d want %d", got, ExitPending)
 	}
-	if got := DiagnosticExitCode(StatusCommand, true); got != ExitPending {
-		t.Fatalf("actionable status=%d want %d", got, ExitPending)
+	if got := DiagnosticExitCode(StatusCommand, true); got != ExitOK {
+		t.Fatalf("actionable status=%d want %d", got, ExitOK)
 	}
 	if got := DiagnosticExitCode(DoctorCommand, true); got != ExitRejected {
 		t.Fatalf("doctor=%d", got)
@@ -841,13 +858,13 @@ func TestStatusMergedExitCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("problem without projection failure exits 2", func(t *testing.T) {
+	t.Run("quota problem is still reported in JSON", func(t *testing.T) {
 		spy := newDepsSpy()
 		spy.StatusReportValue = service.MergedStatusReport{Problem: true}
 		var out bytes.Buffer
-		code := Run(context.Background(), []string{"status"}, strings.NewReader(""), &out, io.Discard, spy.Dependencies())
-		if code != ExitPending {
-			t.Fatalf("exit=%d want 2", code)
+		code := Run(context.Background(), []string{"status", "--json"}, nil, &out, io.Discard, spy.Dependencies())
+		if code != ExitOK || !strings.Contains(out.String(), `"problem":true`) {
+			t.Fatalf("exit=%d output=%s", code, &out)
 		}
 	})
 }

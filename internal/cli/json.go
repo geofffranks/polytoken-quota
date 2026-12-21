@@ -455,8 +455,8 @@ func evalEnvelope(r selection.Report) evalReportJSON {
 
 // encodeJSON writes exactly one JSON object to w. stderr stays empty except on
 // encoder failure.
-func encodeJSON(w io.Writer, v any) {
+func encodeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	return enc.Encode(v)
 }

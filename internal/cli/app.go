@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -114,12 +115,9 @@ func MutationExitCode(o service.Outcome) int {
 }
 
 // DiagnosticExitCode maps a diagnostic command and its actionable flag to a
-// process exit code. Status quota problems exit 2; doctor findings exit 1.
+// process exit code after a complete report. Only doctor findings affect it.
 func DiagnosticExitCode(command DiagnosticCommand, actionable bool) int {
 	if command == StatusCommand {
-		if actionable {
-			return ExitPending
-		}
 		return ExitOK
 	}
 	if actionable {
@@ -382,15 +380,20 @@ func runStatus(ctx context.Context, args []string, deps Dependencies, stdout, st
 		}
 		return ExitRejected
 	}
-	s := newStyler(stdout, jsonOut)
+	var writeErr error
 	if jsonOut {
-		encodeJSON(stdout, statusEnvelope(report))
+		writeErr = encodeJSON(stdout, statusEnvelope(report))
 	} else {
-		writeMergedStatusText(stdout, report, s)
+		out := bufio.NewWriter(stdout)
+		writeMergedStatusText(out, report, newStyler(stdout, false))
+		writeErr = out.Flush()
 	}
-	// A failed route projection is a partial report: exit 1 even when the
-	// tables still render. Quota problems exit 2 only without a partial
-	// condition.
+	if writeErr != nil {
+		fmt.Fprintln(stderr, "status: could not write report")
+		return ExitRejected
+	}
+	// A failed route projection leaves the report incomplete even when the
+	// remaining tables render.
 	for _, route := range report.Routes {
 		if route.ProjectionError {
 			return ExitRejected
