@@ -73,7 +73,7 @@ func projectLegacyQuota(desired policy.Desired, observed state.State, asOf time.
 		}
 		entry.LastRank = ps.Routing.LastRank
 		entry.LastDecisionAt = ps.Routing.LastDecisionAt
-		if providerHasProblem(ps, freshness[name], asOf) {
+		if providerHasProblem(observed.Providers[name], freshness[name], asOf) {
 			problem = true
 		}
 		out = append(out, entry)

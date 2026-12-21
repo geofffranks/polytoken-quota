@@ -239,6 +239,32 @@ func TestMergedStatusViewConsolidatesSnapshot(t *testing.T) {
 	}
 }
 
+func TestMergedStatusProblemUsesQuotaEvidence(t *testing.T) {
+	d, _ := diagnosticFixture(t, true)
+	pct := 100.0
+	ps := state.ProviderState{Availability: state.Unavailable, QuotaSnapshot: &quota.QuotaSnapshot{
+		Availability: quota.QuotaUnavailable, CheckedAt: diagnosticAsOf, Status: quota.SourceFresh,
+		Windows: []quota.QuotaWindow{{Name: "weekly", UsagePercent: &pct}},
+	}}
+	check := func(label string, want bool) {
+		t.Helper()
+		d.observed.Providers["alpha"] = ps
+		report := diagnosticCoordinator(d).BuildDiagnosticSnapshot(context.Background()).MergedStatusView()
+		if report.Error != "" || report.Problem != want {
+			t.Fatalf("%s: error=%q problem=%v, want %v", label, report.Error, report.Problem, want)
+		}
+	}
+	check("fresh exhaustion", false)
+	ps.QuotaSnapshot.CheckedAt = diagnosticAsOf.Add(-2 * time.Hour)
+	check("stale exhaustion", true)
+	ps.QuotaSnapshot.CheckedAt = diagnosticAsOf
+	ps.QuotaSnapshot.Windows = nil
+	ps.QuotaSnapshot.Condition = quota.ConditionBalanceDrained
+	check("reported drained balance", false)
+	ps.QuotaSnapshot.Condition = ""
+	check("no usable evidence", true)
+}
+
 func TestMergedStatusViewStatusPrecedence(t *testing.T) {
 	observedAt := diagnosticAsOf.Add(-10 * time.Minute)
 	tests := []struct {

@@ -148,7 +148,7 @@ func (c *Coordinator) QuotaStatus(_ context.Context) QuotaStatusReport {
 		}
 		entry.LastRank = ps.Routing.LastRank
 		entry.LastDecisionAt = ps.Routing.LastDecisionAt
-		if providerHasProblem(ps, freshness[name], now) {
+		if providerHasProblem(observed.Providers[name], freshness[name], now) {
 			report.Problem = true
 		}
 		report.Providers = append(report.Providers, entry)
@@ -156,29 +156,24 @@ func (c *Coordinator) QuotaStatus(_ context.Context) QuotaStatusReport {
 	return report
 }
 
-// providerHasProblem reports whether a provider has a pending quota problem: a
-// failed last attempt, or a stale (or missing) successful snapshot relative to
-// its freshness TTL (when known).
+// providerHasProblem checks the original observation, not the availability
+// used for routing. A known out-of-quota condition is itself usable evidence.
 func providerHasProblem(ps state.ProviderState, ttl time.Duration, now time.Time) bool {
-	if ps.Availability == state.Unavailable {
-		return true
-	}
-	if ps.QuotaSnapshot == nil && ps.QuotaAttempt == nil {
-		return true
-	}
 	if ps.QuotaAttempt != nil && ps.QuotaAttempt.Status == quota.SourceFailed {
 		return true
 	}
-	if ps.QuotaSnapshot != nil {
-		snap := ps.QuotaSnapshot
-		if snap.EffectiveRemaining() == nil || snap.Availability == quota.QuotaUnknown {
-			return true
-		}
-		if ttl > 0 && now.Sub(snap.CheckedAt) > ttl {
-			return true
-		}
+	snap := ps.QuotaSnapshot
+	if snap == nil || snap.Status == quota.SourceFailed || (ttl > 0 && now.Sub(snap.CheckedAt) > ttl) {
+		return true
 	}
-	return false
+	switch snap.Availability {
+	case quota.QuotaUnavailable:
+		return !quota.ValidQuotaCondition(snap.Condition) && snap.EffectiveRemaining() == nil
+	case quota.QuotaAvailable:
+		return snap.EffectiveRemaining() == nil
+	default:
+		return true
+	}
 }
 
 // sanitizeMsg returns a bounded, generic error summary prefixed with ctx,
