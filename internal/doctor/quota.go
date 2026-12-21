@@ -222,6 +222,16 @@ func QuotaFindings(probes []QuotaProbe, reconcilePending bool, now time.Time) []
 			})
 		}
 		if p.Snapshot != nil {
+			// A snapshot that reports unavailable availability and names its
+			// out-of-quota condition (e.g. key blocked, in overage, balance
+			// drained) carries a usable signal even without usable numeric
+			// windows: the condition itself is the signal. The quota-unusable
+			// warning would misreport that known out-of-quota state as missing
+			// data, so it is suppressed; the quota-condition finding below
+			// keeps naming the condition instead. Snapshots without a known
+			// condition — unknown availability, or no usable windows and no
+			// condition — are genuine missing/invalid data and still warn.
+			knownOutOfQuota := p.Snapshot.Availability == quota.QuotaUnavailable && p.Snapshot.Condition != ""
 			if p.Snapshot.Status == quota.SourcePartial {
 				severity := Info
 				code := "quota-partial"
@@ -232,14 +242,15 @@ func QuotaFindings(probes []QuotaProbe, reconcilePending bool, now time.Time) []
 					message = fmt.Sprintf("provider %s quota snapshot is partial with no usable quota signal; routing remains disabled for it.", clean)
 				}
 				findings = append(findings, Finding{Code: code, TargetID: clean, Severity: severity, Message: message, Remediation: "run `check` to refresh the snapshot"})
-			} else if p.Snapshot.EffectiveRemaining() == nil || p.Snapshot.Availability == quota.QuotaUnknown {
+			} else if !knownOutOfQuota && (p.Snapshot.EffectiveRemaining() == nil || p.Snapshot.Availability == quota.QuotaUnknown) {
 				findings = append(findings, Finding{Code: "quota-unusable", TargetID: clean, Severity: Warning, Message: fmt.Sprintf("provider %s quota snapshot has no usable quota signal; routing remains disabled for it.", clean), Remediation: "run `check` to refresh the snapshot"})
 			}
-			// A windowed snapshot that still names its out-of-quota condition
-			// (usable numbers retained while unavailable, e.g. subscription
-			// overage) has no "no usable quota signal" finding, so the human
-			// doctor output would otherwise lose the condition entirely.
-			if len(p.Snapshot.Windows) > 0 && p.Snapshot.Condition != "" {
+			// The quota-condition finding names the known out-of-quota
+			// condition so the human doctor output explains why the provider
+			// stays unavailable for routing, whether or not the snapshot
+			// retained usable numeric windows (e.g. subscription overage keeps
+			// its windows; a drained balance may not).
+			if knownOutOfQuota {
 				findings = append(findings, Finding{
 					Code:        "quota-condition",
 					TargetID:    clean,

@@ -627,6 +627,45 @@ func TestQuotaFindingsFreshUnusableSnapshotIsActionable(t *testing.T) {
 	}
 }
 
+// TestQuotaFindingsKnownOutOfQuotaSuppressesUnusable verifies that a snapshot
+// naming its out-of-quota condition (e.g. a windowless drained balance) is not
+// reported as "no usable quota signal": the condition is the signal. The
+// quota-condition info finding keeps explaining why routing stays disabled.
+func TestQuotaFindingsKnownOutOfQuotaSuppressesUnusable(t *testing.T) {
+	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
+	snap := &quota.QuotaSnapshot{
+		MappingID: "neuralwatt", CheckedAt: now, Status: quota.SourceFresh,
+		Availability: quota.QuotaUnavailable, Condition: quota.ConditionBalanceDrained,
+	}
+	findings := QuotaFindings([]QuotaProbe{{
+		Provider: "neuralwatt", HasQuotaConfig: true, FreshnessTTL: time.Hour,
+		Snapshot: snap, Supported: true,
+	}}, false, now)
+	if len(findings) != 1 || findings[0].Code != "quota-condition" || findings[0].Severity != Info {
+		t.Fatalf("findings=%+v, want one quota-condition info finding", findings)
+	}
+	if !strings.Contains(findings[0].Message, "balance drained") || !strings.Contains(findings[0].Message, "unavailable") {
+		t.Fatalf("finding=%+v", findings[0])
+	}
+}
+
+// TestQuotaFindingsGenuinelyUnusableStillWarns verifies snapshots with no
+// usable signal and no named out-of-quota condition — unavailable availability
+// without a condition, and unknown availability — keep the quota-unusable
+// warning instead of being silently suppressed.
+func TestQuotaFindingsGenuinelyUnusableStillWarns(t *testing.T) {
+	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
+	for _, snap := range []*quota.QuotaSnapshot{
+		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnavailable},
+		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnknown},
+	} {
+		findings := QuotaFindings([]QuotaProbe{{Provider: "codex", HasQuotaConfig: true, FreshnessTTL: time.Hour, Snapshot: snap, Supported: true}}, false, now)
+		if len(findings) != 1 || findings[0].Code != "quota-unusable" || findings[0].Severity != Warning {
+			t.Fatalf("snapshot=%+v findings=%+v, want one quota-unusable warning", snap, findings)
+		}
+	}
+}
+
 // TestQuotaFindingsUnsupportedAdapter verifies a provider with a quota config
 // but an unsupported adapter produces a warning finding.
 func TestQuotaFindingsUnsupportedAdapter(t *testing.T) {
