@@ -30,6 +30,11 @@ const (
 // reason — into which every disabled cause collapses.
 const disabledRankExplanation = "ineligible: disabled"
 
+// dailyFreeEnergyAvailableReason names the availability reading when a usable
+// Neuralwatt daily free energy allowance lifts the row's quota-derived cause:
+// the same bypass the provider gate applies before quota-derived gating.
+const dailyFreeEnergyAvailableReason = "available via daily free energy"
+
 // MergedStatusProvider is one provider row: consolidated status, ranking
 // metadata, raw quota window numbers, the earliest upcoming reset, and the
 // gate attribution when quota holds the provider's enabled field off.
@@ -155,6 +160,11 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 	for _, provider := range s.providers {
 		rank := ranks[provider.MappingID]
 		reason := rank.Explanation
+		// The daily free energy bypass mirrors the provider gate: when the
+		// Neuralwatt daily allowance currently covers labelled models,
+		// reconcile exempts the provider from quota-derived gating, so this
+		// row must not read as held off by quota either.
+		dailyBypass := s.dailyFreeEnergyUsable(provider.MappingID)
 		// The ranking's mode explanation collapses every disabled cause into
 		// "ineligible: disabled". When the row's own aggregated axes name a
 		// quota cause — an exhausted quota axis, or an availability axis held
@@ -165,7 +175,11 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 		if rank.Explanation == disabledRankExplanation && !provider.ManualDisabled &&
 			provider.Freshness != FreshnessMissing &&
 			(provider.Quota == state.QuotaExhausted || provider.Availability == state.Unavailable) {
-			reason = "ineligible: out of quota"
+			if dailyBypass {
+				reason = dailyFreeEnergyAvailableReason
+			} else {
+				reason = "ineligible: out of quota"
+			}
 		}
 		// A signal-held gate names itself ahead of the ranking explanation: the
 		// reason a provider is OFF must lead the row, and the ranking
@@ -178,11 +192,18 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 		if provider.QuotaGateSuspended {
 			reason += "; quota gating suspended"
 		}
+		status := mergedProviderStatus(provider)
+		if dailyBypass && status == StatusUnavailable {
+			// The bypass implies a fresh snapshot with usable daily energy, so
+			// the only way this row read unavailable is the overage-driven
+			// availability axis: present it as available, like the gate does.
+			status = StatusAvailable
+		}
 		row := MergedStatusProvider{
 			Provider:        provider.MappingID,
 			Adapter:         provider.Adapter,
 			ResetCredits:    cloneResetCredits(provider.ResetCredits),
-			Status:          mergedProviderStatus(provider),
+			Status:          status,
 			Rank:            rank.Rank,
 			OffPeak:         rank.OffPeak,
 			Eligible:        rank.Eligible,
@@ -232,6 +253,18 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 		report.Routes = append(report.Routes, row)
 	}
 	return report
+}
+
+// dailyFreeEnergyUsable reports whether the mapping's current daily free
+// energy allowance passes the same eligibility check the provider gate applies
+// before quota-derived gating (dailyFreeEnergyEligible). Mappings without a
+// desired policy entry stay false.
+func (s DiagnosticSnapshot) dailyFreeEnergyUsable(mappingID string) bool {
+	mapping, ok := s.desired.Providers[policy.MappingID(mappingID)]
+	if !ok {
+		return false
+	}
+	return dailyFreeEnergyEligible(mappingID, mapping, s.observed.Providers[mappingID], s.asOf)
 }
 
 func providerPollingStatus(provider ProviderProjection, asOf time.Time, evidence *quota.EvidenceRegistry, pollerEnabled bool) string {

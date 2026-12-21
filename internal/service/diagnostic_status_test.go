@@ -358,6 +358,85 @@ func TestMergedStatusOutOfQuotaReasonEndToEnd(t *testing.T) {
 	}
 }
 
+// TestMergedStatusDailyFreeEnergyBypassPresentsAvailable pins the presentation
+// twin of the provider gate's daily free energy bypass: when the Neuralwatt
+// daily allowance passes dailyFreeEnergyEligible, a row whose axes name a
+// quota cause reads available (status and reason) instead of
+// "ineligible: out of quota", and a provider without usable daily energy
+// keeps the out-of-quota presentation.
+func TestMergedStatusDailyFreeEnergyBypassPresentsAvailable(t *testing.T) {
+	asOf := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	checkedAt := asOf.Add(-time.Minute)
+	resetAt := asOf.Add(time.Hour)
+	fresh := func(id string, daily *quota.DailyFreeEnergy) *quota.QuotaSnapshot {
+		snapshot := &quota.QuotaSnapshot{
+			MappingID: id, CheckedAt: checkedAt, Status: quota.SourceFresh,
+			Availability: quota.QuotaUnavailable,
+		}
+		if daily != nil {
+			snapshot.DailyFreeEnergy = daily
+		}
+		return snapshot
+	}
+	usableDaily := &quota.DailyFreeEnergy{
+		Included: 0.15, Used: 0.05, Remaining: 0.1, ResetAt: resetAt,
+		ModelLabels: []string{"DeepSeek-V4"},
+	}
+	mkProjection := func(id string) ProviderProjection {
+		return ProviderProjection{
+			MappingID: id, Adapter: "neuralwatt", Quota: state.QuotaExhausted,
+			Availability: state.Unavailable, EffectiveMode: state.ModeDisabled,
+			CheckedAt: checkedAt, Freshness: FreshnessFresh,
+			SnapshotAvailability: quota.QuotaUnavailable, Condition: "in overage",
+		}
+	}
+	view := DiagnosticSnapshot{
+		asOf: asOf,
+		providers: []ProviderProjection{
+			mkProjection("bypass"),
+			mkProjection("depleted"),
+		},
+		ranks: []RankEntryReport{
+			{MappingID: "bypass", Explanation: disabledRankExplanation},
+			{MappingID: "depleted", Explanation: disabledRankExplanation},
+		},
+		desired: policy.Desired{Providers: map[policy.MappingID]policy.Mapping{
+			"bypass":   {Quota: &policy.QuotaConfig{Adapter: "neuralwatt", FreshnessTTL: time.Hour}},
+			"depleted": {Quota: &policy.QuotaConfig{Adapter: "neuralwatt", FreshnessTTL: time.Hour}},
+		}},
+		observed: state.State{Providers: map[string]state.ProviderState{
+			"bypass":   {QuotaSnapshot: fresh("bypass", usableDaily)},
+			"depleted": {QuotaSnapshot: fresh("depleted", &quota.DailyFreeEnergy{
+				Included: 0.15, Used: 0.15, Remaining: 0, ResetAt: resetAt,
+				ModelLabels: []string{"DeepSeek-V4"},
+			})},
+		}},
+	}
+	rowFor := func(id string) MergedStatusProvider {
+		for _, row := range view.MergedStatusView().Providers {
+			if row.Provider == id {
+				return row
+			}
+		}
+		t.Fatalf("provider %q missing from report", id)
+		return MergedStatusProvider{}
+	}
+	bypass := rowFor("bypass")
+	if bypass.Status != StatusAvailable {
+		t.Fatalf("bypass status = %q, want %q", bypass.Status, StatusAvailable)
+	}
+	if bypass.Reason != dailyFreeEnergyAvailableReason {
+		t.Fatalf("bypass reason = %q, want %q", bypass.Reason, dailyFreeEnergyAvailableReason)
+	}
+	depleted := rowFor("depleted")
+	if depleted.Status != StatusUnavailable {
+		t.Fatalf("depleted status = %q, want %q", depleted.Status, StatusUnavailable)
+	}
+	if depleted.Reason != "ineligible: out of quota" {
+		t.Fatalf("depleted reason = %q, want %q", depleted.Reason, "ineligible: out of quota")
+	}
+}
+
 // TestMergedStatusUnavailableSnapshotReasonOutOfQuota pins the in-overage
 // shape: a raw snapshot reporting unavailable (no usable remaining) drives the
 // aggregated availability axis down, and the reason names the quota cause.
