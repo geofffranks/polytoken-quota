@@ -276,6 +276,19 @@ func doctorQuotaFindings(t *testing.T, observed state.State, desired policy.Desi
 	return doctor.QuotaFindings(probes, false, now)
 }
 
+func TestDoctorProbesPreserveUnavailableQuota(t *testing.T) {
+	desired := policy.Desired{Providers: map[policy.MappingID]policy.Mapping{
+		"clod": {Quota: &policy.QuotaConfig{Adapter: "anthropic"}},
+	}}
+	observed := state.State{Providers: map[string]state.ProviderState{
+		"clod": {Availability: state.Unavailable, QuotaSnapshot: &quota.QuotaSnapshot{Availability: quota.QuotaUnavailable}},
+	}}
+	probes, _ := buildDoctorQuotaProbes(doctorQuotaInputs{desired: desired, observed: observed})
+	if got := probes[0].Snapshot.Availability; got != quota.QuotaUnavailable {
+		t.Fatalf("doctor received %v for a known unavailable provider", got)
+	}
+}
+
 func TestDoctorProbesIncludeNormalizedMappings(t *testing.T) {
 	now := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
 	desired := policy.Desired{Providers: map[policy.MappingID]policy.Mapping{

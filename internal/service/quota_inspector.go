@@ -59,7 +59,9 @@ func buildDoctorQuotaProbes(in doctorQuotaInputs) ([]doctor.QuotaProbe, bool) {
 	for _, name := range sorted {
 		ps := in.observed.Providers[name]
 		cfg, configuredMapping := configs[name]
-		if configuredMapping {
+		// Doctor needs the provider's explicit unavailable observation, not
+		// the unknown availability used to keep routing disabled.
+		if configuredMapping && (ps.QuotaSnapshot == nil || ps.QuotaSnapshot.Availability != quota.QuotaUnavailable) {
 			ps = aggregateMappingState(name, in.observed.Providers)
 		}
 		if ps.Availability == state.Unavailable && ps.QuotaSnapshot == nil {
