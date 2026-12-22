@@ -19,7 +19,7 @@ import (
 
 func TestBuiltInAdapterRegistry(t *testing.T) {
 	definitions := AdapterDefinitions()
-	want := []string{"anthropic", "anthropic-subscription", "codex", "mistral", "neuralwatt", "opencode-go", "zai"}
+	want := []string{"anthropic", "anthropic-subscription", "codex", "mistral", "mistral-vibe", "neuralwatt", "opencode-go", "zai"}
 	if len(definitions) != len(want) {
 		t.Fatalf("definitions=%d want %d", len(definitions), len(want))
 	}
@@ -43,9 +43,9 @@ func TestBuiltInAdapterRegistry(t *testing.T) {
 }
 
 // TestLegacyAdapterSeamFreezesLegacySet pins the legacy-specific adapter seam:
-// mistral joins the full registry (provider-only selection and diagnostics)
-// but is excluded from the legacy predicate and diagnostic list, so a legacy
-// adapter-keyed file keeps its pre-mistral outcomes byte-for-byte.
+// mistral and mistral-vibe join the full registry (provider-only selection and
+// diagnostics) but are excluded from the legacy predicate and diagnostic list,
+// so a legacy adapter-keyed file keeps its pre-mistral outcomes byte-for-byte.
 func TestLegacyAdapterSeamFreezesLegacySet(t *testing.T) {
 	legacy := LegacyAdapterNames()
 	want := []string{"anthropic", "anthropic-subscription", "codex", "neuralwatt", "opencode-go", "zai"}
@@ -59,6 +59,9 @@ func TestLegacyAdapterSeamFreezesLegacySet(t *testing.T) {
 	}
 	if KnownLegacyAdapter("mistral") {
 		t.Fatal("provider-only-only mistral must not be legacy-selectable")
+	}
+	if KnownLegacyAdapter("mistral-vibe") {
+		t.Fatal("provider-only-only mistral-vibe must not be legacy-selectable")
 	}
 	if !KnownAdapter("mistral") || !KnownLegacyAdapter("codex") {
 		t.Fatal("full registry must include mistral while keeping legacy adapters")

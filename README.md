@@ -219,6 +219,47 @@ must be finite and non-negative, and a well-defined limit window whose
 exactly as before — omitted `quota` stays unconfigured, and any explicit
 `quota` block is rejected with the unchanged legacy diagnostic.
 
+### Mistral Vibe adapter
+
+The `mistral-vibe` adapter polls the same two read-only **Beta Billing**
+endpoints as the `mistral` adapter with the same transient `MISTRAL_API_KEY`
+credential (`Authorization: Bearer`, operator decision: same Mistral
+account), but decodes the **Vibe** family and ignores the API family
+entirely:
+
+- `GET https://api.mistral.ai/v1/billing/budget` — `vibe_budget` only;
+  `api_budget` is never decoded. The reported `usage_percentage` drives
+  usage, remaining quota, and exhaustion. The observed `vibe_budget` shape
+  carries no `windows`; when a provider response does include them, the
+  shared budget semantics apply unchanged (first `month` window
+  authoritative, the top-level summary a cross-checked duplicate at the 0.05
+  tolerance, conflicting duplicates failing the section closed). The vibe
+  budget month is assumed to start one calendar month before `reset_at` (the
+  same operator decision as the API budget), so the `vibe-budget` window
+  publishes a real period and participates in the use-it-or-lose-it pace
+  signal and the quota-cycle anchor.
+- `GET https://api.mistral.ai/v1/billing/spending-limits/me` — spending
+  limits filtered to Vibe-applicable products (the universal `all` product,
+  or any product with the `vibe` prefix — observed `vibe`, `vibe_code`,
+  `vibe_work`), plus the shared-limit `blocked.vibe` state. API-only limits
+  and `blocked.api` are ignored.
+
+Both endpoints are always attempted independently with the same
+partial/fresh/failed combination and sanitized status-only diagnostics as the
+mistral adapter. The provider is gated off when `blocked.vibe` is set, when
+any Vibe-applicable spending limit is reached (fixed non-resetting limits
+included, `used > amount` treated as reached), or when the vibe budget is at
+or beyond 100%.
+
+Both Beta contracts are mandatory evidence, reviewed quarterly with synthetic
+fixtures under `contract/testdata/quota/mistral-vibe/`; doctor, polling,
+release validation, and the CI completeness guard all require both records.
+The two billing families never share evidence: each adapter's support check
+requires its own provider-keyed contracts. `mistral-vibe` is **provider-only
+only**: it is selected with an explicit `quota.adapter: mistral-vibe` under a
+provider-only enrollment, and a legacy mapping literally named `mistral-vibe`
+behaves exactly as before.
+
 ### Anthropic adapters
 
 The default `anthropic` API mode is for pay-as-you-go Anthropic **API** accounts.

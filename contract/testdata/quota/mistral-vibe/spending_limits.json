@@ -1,0 +1,66 @@
+{
+  "user": {
+    "exempt": false,
+    "limits": [
+      {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "amount": 20,
+        "anchor": "calendar",
+        "currency": "EUR",
+        "locked": false,
+        "period": "day",
+        "period_count": 1,
+        "product": "vibe_code",
+        "products": ["vibe_code"],
+        "reached": false,
+        "resets_at": "2026-12-23T00:00:00Z",
+        "source": "default",
+        "used": 5,
+        "user_group_id": null
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000004",
+        "amount": 100,
+        "anchor": "calendar",
+        "currency": "EUR",
+        "locked": false,
+        "period": "day",
+        "period_count": 1,
+        "product": "api",
+        "products": ["api"],
+        "reached": true,
+        "resets_at": "2026-12-23T00:00:00Z",
+        "source": "default",
+        "used": 100,
+        "user_group_id": null
+      }
+    ]
+  },
+  "api_keys": [
+    {
+      "api_key_id": "00000000-0000-0000-0000-000000000002",
+      "limits": [
+        {
+          "id": "00000000-0000-0000-0000-000000000003",
+          "amount": 200,
+          "anchor": "calendar",
+          "currency": "EUR",
+          "locked": false,
+          "period": "week",
+          "period_count": 2,
+          "product": "all",
+          "products": [],
+          "reached": false,
+          "resets_at": "2027-01-03T00:00:00Z",
+          "source": "override",
+          "used": 30,
+          "user_group_id": null
+        }
+      ]
+    }
+  ],
+  "blocked": {
+    "api": null,
+    "vibe": null
+  }
+}

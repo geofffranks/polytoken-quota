@@ -135,6 +135,11 @@ type MistralSource struct {
 	Credentials CredentialResolver
 	Evidence    *EvidenceRegistry
 	Now         func() time.Time
+
+	// spec selects the billing family this source observes: the API family
+	// (mistral adapter) or the Vibe family (mistral-vibe adapter). Nil/zero
+	// defaults to the API family for hand-constructed sources.
+	spec mistralBillingSpec
 }
 
 // NewMistralSource constructs a source consulting the supplied release-owned
@@ -149,6 +154,7 @@ func NewMistralSource(mappingID string, client *BoundedClient, creds CredentialR
 		Credentials: creds,
 		Evidence:    reg,
 		Now:         func() time.Time { return now },
+		spec:        mistralAPISpec,
 	}
 }
 
@@ -159,6 +165,15 @@ func (m *MistralSource) now() time.Time {
 		return m.Now()
 	}
 	return time.Now()
+}
+
+// billingSpec returns the source's billing family spec, defaulting to the
+// API family when the source was built without one.
+func (m *MistralSource) billingSpec() mistralBillingSpec {
+	if m.spec.providerName == "" {
+		return mistralAPISpec
+	}
+	return m.spec
 }
 
 // cleanMistralKey trims whitespace and strips one layer of matching
@@ -179,11 +194,12 @@ func cleanMistralKey(v string) string {
 // must have fresh evidence, per the adapter's contract metadata. Absent or
 // incomplete evidence fails closed with the registry's sanitized diagnostic.
 func (m *MistralSource) Status() SupportStatus {
-	def, ok := AdapterDefinitionFor(mistralProviderName)
+	name := m.billingSpec().providerName
+	def, ok := AdapterDefinitionFor(name)
 	if !ok {
 		return SupportStatus{
 			Supported: false,
-			Reason:    "provider " + mistralProviderName + " has no recorded contract evidence; record evidence before enabling",
+			Reason:    "provider " + name + " has no recorded contract evidence; record evidence before enabling",
 		}
 	}
 	return SupportFromAdapter(def, m.Evidence, m.now())
@@ -199,13 +215,13 @@ func (m *MistralSource) Fetch(ctx context.Context) (QuotaSnapshot, error) {
 		return m.fail(st.Reason), errors.New(st.Reason)
 	}
 	if m.Client == nil || m.Credentials == nil {
-		msg := "mistral: adapter is not configured"
+		msg := m.billingSpec().errorPrefix + ": adapter is not configured"
 		return m.fail(msg), errors.New(msg)
 	}
 	key, err := m.Credentials.Resolve(CredentialRef{Kind: CredentialEnv, Locator: mistralAPIKeyEnv})
 	key = cleanMistralKey(key)
 	if err != nil || key == "" {
-		msg := "mistral: could not resolve MISTRAL_API_KEY"
+		msg := m.billingSpec().errorPrefix + ": could not resolve MISTRAL_API_KEY"
 		return m.fail(msg), errors.New(msg)
 	}
 	checkedAt := m.now()
@@ -237,13 +253,14 @@ func (m *MistralSource) fetchBudget(ctx context.Context, key string) (mistralBud
 	if err != nil {
 		return mistralBudget{}, errors.New(SanitizeError(err))
 	}
-	if msg := mistralHTTPError(resp.StatusCode); msg != "" {
+	spec := m.billingSpec()
+	if msg := mistralHTTPError(resp.StatusCode, spec.errorPrefix); msg != "" {
 		return mistralBudget{}, errors.New(msg)
 	}
 	if len(resp.Body) == 0 {
-		return mistralBudget{}, errors.New("mistral: budget response is empty")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": budget response is empty")
 	}
-	return parseMistralBudget(resp.Body)
+	return parseBudgetSection(resp.Body, spec)
 }
 
 // fetchSpendingLimits performs the bounded spending-limits GET and decodes
@@ -260,28 +277,30 @@ func (m *MistralSource) fetchSpendingLimits(ctx context.Context, key string) (mi
 	if err != nil {
 		return mistralLimits{}, errors.New(SanitizeError(err))
 	}
-	if msg := mistralHTTPError(resp.StatusCode); msg != "" {
+	spec := m.billingSpec()
+	if msg := mistralHTTPError(resp.StatusCode, spec.errorPrefix); msg != "" {
 		return mistralLimits{}, errors.New(msg)
 	}
 	if len(resp.Body) == 0 {
-		return mistralLimits{}, errors.New("mistral: spending limits response is empty")
+		return mistralLimits{}, errors.New(spec.errorPrefix + ": spending limits response is empty")
 	}
-	return parseMistralSpendingLimits(resp.Body)
+	return parseSpendingLimitsSection(resp.Body, spec)
 }
 
 // mistralHTTPError maps non-2xx statuses to sanitized, adapter-owned
-// messages. Status codes only — never raw bodies or headers.
-func mistralHTTPError(statusCode int) string {
+// messages carrying the observing adapter's prefix. Status codes only —
+// never raw bodies or headers.
+func mistralHTTPError(statusCode int, errorPrefix string) string {
 	if statusCode >= 200 && statusCode < 300 {
 		return ""
 	}
 	switch statusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "mistral: authentication failed; check MISTRAL_API_KEY"
+		return errorPrefix + ": authentication failed; check MISTRAL_API_KEY"
 	case http.StatusTooManyRequests:
-		return "mistral: billing endpoint rate limited (HTTP 429); retry on the next scheduled check"
+		return errorPrefix + ": billing endpoint rate limited (HTTP 429); retry on the next scheduled check"
 	}
-	return fmt.Sprintf("mistral: billing endpoint error (HTTP %d)", statusCode)
+	return fmt.Sprintf("%s: billing endpoint error (HTTP %d)", errorPrefix, statusCode)
 }
 
 // mistralBudget is the decoded budget section. exhausted reports an included
@@ -389,20 +408,67 @@ type mistralBudgetWindowWire struct {
 // being a conflict.
 const mistralBudgetPercentTolerance = 0.05
 
-// parseMistralBudget decodes the api_budget section. The first window named
-// "month" is the authoritative budget observation; the top-level summary is a
-// cross-checked duplicate (conflicting duplicates are malformed and fail the
-// section closed). When no month window exists the top-level summary is the
-// budget observation. Vibe budgets are ignored entirely.
+// mistralBillingSpec parameterizes the shared Beta Billing parsing between the
+// mistral adapter (API family) and the mistral-vibe adapter (Vibe family):
+// which budget envelope and blocked field to decode, the adapter-fixed window
+// names, which spending limits apply, and the sanitized error prefix.
+type mistralBillingSpec struct {
+	// providerName is the adapter's registered provider name; it keys the
+	// evidence registry and the adapter definition lookup.
+	providerName string
+	// errorPrefix is the sanitized diagnostic prefix, without the colon.
+	errorPrefix string
+	// budgetKey selects the budget envelope field ("api_budget" or
+	// "vibe_budget"); the other family's envelope is ignored entirely.
+	budgetKey string
+	// blockedKey selects the blocked object field ("api" or "vibe"); the
+	// other family's block state is ignored entirely.
+	blockedKey string
+	// budgetWindowName and limitWindowName are the adapter-fixed snapshot
+	// window names; provider-supplied names are never copied.
+	budgetWindowName string
+	limitWindowName  string
+	// limitApplies reports whether a spending limit constrains this family.
+	limitApplies func(mistralLimitWire) bool
+}
+
+// mistralAPISpec is the mistral adapter's API-key family: the historical
+// behavior of this file, with byte-identical assembled messages.
+var mistralAPISpec = mistralBillingSpec{
+	providerName:     "mistral",
+	errorPrefix:      "mistral",
+	budgetKey:        "api_budget",
+	blockedKey:       "api",
+	budgetWindowName: mistralBudgetWindowName,
+	limitWindowName:  mistralLimitWindowName,
+	limitApplies:     mistralLimitApplies,
+}
+
+// parseMistralBudget decodes the API family's budget section.
 func parseMistralBudget(body []byte) (mistralBudget, error) {
+	return parseBudgetSection(body, mistralAPISpec)
+}
+
+// parseBudgetSection decodes one family's budget envelope. The first window
+// named "month" is the authoritative budget observation; the top-level
+// summary is a cross-checked duplicate (conflicting duplicates are malformed
+// and fail the section closed). When no month window exists the top-level
+// summary is the budget observation. The other family's budget envelope is
+// ignored entirely.
+func parseBudgetSection(body []byte, spec mistralBillingSpec) (mistralBudget, error) {
 	var envelope struct {
-		APIBudget json.RawMessage `json:"api_budget"`
+		APIBudget  json.RawMessage `json:"api_budget"`
+		VibeBudget json.RawMessage `json:"vibe_budget"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return mistralBudget{}, errors.New("mistral: budget response is invalid (could not decode JSON)")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": budget response is invalid (could not decode JSON)")
 	}
-	if len(envelope.APIBudget) == 0 || string(envelope.APIBudget) == "null" {
-		return mistralBudget{}, errors.New("mistral: budget response has no api_budget")
+	raw := envelope.APIBudget
+	if spec.budgetKey == "vibe_budget" {
+		raw = envelope.VibeBudget
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": budget response has no "+spec.budgetKey)
 	}
 	var detail struct {
 		InitialBudget *float64                  `json:"initial_budget"`
@@ -410,8 +476,8 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 		ResetAt       *string                   `json:"reset_at"`
 		Windows       []mistralBudgetWindowWire `json:"windows"`
 	}
-	if err := json.Unmarshal(envelope.APIBudget, &detail); err != nil {
-		return mistralBudget{}, errors.New("mistral: api_budget is invalid")
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " is invalid")
 	}
 
 	// Authoritative selection: first window named "month", else the
@@ -431,7 +497,7 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 	} else if win.UsagePercent != nil && detail.UsagePercent != nil &&
 		finite(*win.UsagePercent) && finite(*detail.UsagePercent) &&
 		math.Abs(*win.UsagePercent-*detail.UsagePercent) > mistralBudgetPercentTolerance {
-		return mistralBudget{}, errors.New("mistral: conflicting duplicate budget usage")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": conflicting duplicate budget usage")
 	}
 	// The top-level summary percentage is the fallback when the month window
 	// reports none (or when no month window exists). A non-finite summary
@@ -439,7 +505,7 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 	summaryPercent := detail.UsagePercent
 	summaryConsulted := win.UsagePercent == nil
 	if summaryConsulted && summaryPercent != nil && !finite(*summaryPercent) {
-		return mistralBudget{}, errors.New("mistral: api_budget has an invalid usage percentage")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " has an invalid usage percentage")
 	}
 
 	out := mistralBudget{}
@@ -467,26 +533,26 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 		percent = percentOf(summaryPercent)
 	}
 	if win.UsagePercent != nil && !finite(*win.UsagePercent) {
-		return mistralBudget{}, errors.New("mistral: api_budget has an invalid usage percentage")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " has an invalid usage percentage")
 	}
 
-	w := QuotaWindow{Name: mistralBudgetWindowName}
+	w := QuotaWindow{Name: spec.budgetWindowName}
 	if win.Amount != nil {
 		// A present amount must be finite and non-negative, mirroring the
 		// spending-limits parsing; anything else fails the section closed
 		// instead of silently falling back to the percent signal.
 		if !finiteNonNegative(*win.Amount) {
-			return mistralBudget{}, errors.New("mistral: api_budget has an invalid amount")
+			return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " has an invalid amount")
 		}
 	}
 	if win.Amount != nil && *win.Amount > 0 && win.Used != nil {
 		// Raw amounts are validated as before even when a percentage is
 		// reported; they just never replace it.
 		if !finiteNonNegative(*win.Used) {
-			return mistralBudget{}, errors.New("mistral: api_budget has an invalid used value")
+			return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " has an invalid used value")
 		}
 		if *win.Used > *win.Amount {
-			return mistralBudget{}, errors.New("mistral: budget used exceeds its amount")
+			return mistralBudget{}, errors.New(spec.errorPrefix + ": budget used exceeds its amount")
 		}
 	}
 	if percent != nil {
@@ -504,7 +570,7 @@ func parseMistralBudget(body []byte) (mistralBudget, error) {
 		p := clampRange(*win.Used / *win.Amount * 100, 0, 100)
 		w.UsagePercent = &p
 	} else {
-		return mistralBudget{}, errors.New("mistral: api_budget has no usable budget signal")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": " + spec.budgetKey + " has no usable budget signal")
 	}
 
 	// Reset: the window's resets_at, else the top-level reset_at. Published
@@ -574,7 +640,7 @@ func mistralLimitApplies(l mistralLimitWire) bool {
 // week scaled by period_count); month/year/none, absent periods, and unknown
 // values carry nil — calendar lengths are never invented, and such windows
 // can never anchor the quota cycle or drive a pace signal.
-func mistralLimitPeriod(l mistralLimitWire) (*time.Duration, error) {
+func mistralLimitPeriod(l mistralLimitWire, errorPrefix string) (*time.Duration, error) {
 	if l.Period == nil {
 		return nil, nil
 	}
@@ -595,7 +661,7 @@ func mistralLimitPeriod(l mistralLimitWire) (*time.Duration, error) {
 	count := 1.0
 	if l.PeriodCount != nil {
 		if !finite(*l.PeriodCount) || *l.PeriodCount < 1 {
-			return nil, errors.New("mistral: spending limit has an invalid period_count")
+			return nil, errors.New(errorPrefix + ": spending limit has an invalid period_count")
 		}
 		count = *l.PeriodCount
 	}
@@ -603,7 +669,7 @@ func mistralLimitPeriod(l mistralLimitWire) (*time.Duration, error) {
 		// A converted duration beyond any sane bound is provider nonsense;
 		// converting it would overflow time.Duration, so fail the section
 		// closed like any other malformed window definition.
-		return nil, errors.New("mistral: spending limit has an invalid period_count")
+		return nil, errors.New(errorPrefix + ": spending limit has an invalid period_count")
 	}
 	d := time.Duration(count * float64(unit))
 	return &d, nil
@@ -614,12 +680,18 @@ func mistralLimitPeriod(l mistralLimitWire) (*time.Duration, error) {
 // far below this.
 const mistralMaxLimitPeriod = 365 * 24 * time.Hour
 
-// parseMistralSpendingLimits decodes the caller-scoped spending-limits
-// section: the owner's user.limits (when present) and the current key's
-// api_keys[].limits, filtered to API-applicable products. Empty arrays with
-// null blocks decode successfully. A non-null blocked.api means API requests
-// are refused now; its reason/message/limit payload is never decoded further.
+// parseMistralSpendingLimits decodes the API family's spending-limits section.
 func parseMistralSpendingLimits(body []byte) (mistralLimits, error) {
+	return parseSpendingLimitsSection(body, mistralAPISpec)
+}
+
+// parseSpendingLimitsSection decodes one family's spending-limits section:
+// the owner's user.limits (when present) and the current key's
+// api_keys[].limits, filtered to the family's applicable products. Empty
+// arrays with null blocks decode successfully. A non-null blocked object on
+// the family's field means those requests are refused now; its
+// reason/message/limit payload is never decoded further.
+func parseSpendingLimitsSection(body []byte, spec mistralBillingSpec) (mistralLimits, error) {
 	var payload struct {
 		User *struct {
 			Limits []mistralLimitWire `json:"limits"`
@@ -628,26 +700,33 @@ func parseMistralSpendingLimits(body []byte) (mistralLimits, error) {
 			Limits []mistralLimitWire `json:"limits"`
 		} `json:"api_keys"`
 		Blocked *struct {
-			API json.RawMessage `json:"api"`
+			API  json.RawMessage `json:"api"`
+			Vibe json.RawMessage `json:"vibe"`
 		} `json:"blocked"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return mistralLimits{}, errors.New("mistral: spending limits response is invalid (could not decode JSON)")
+		return mistralLimits{}, errors.New(spec.errorPrefix + ": spending limits response is invalid (could not decode JSON)")
 	}
 
 	out := mistralLimits{}
-	if payload.Blocked != nil && len(payload.Blocked.API) > 0 && string(payload.Blocked.API) != "null" {
-		out.blocked = true
+	if payload.Blocked != nil {
+		blockedRaw := payload.Blocked.API
+		if spec.blockedKey == "vibe" {
+			blockedRaw = payload.Blocked.Vibe
+		}
+		if len(blockedRaw) > 0 && string(blockedRaw) != "null" {
+			out.blocked = true
+		}
 	}
 
 	partial := false
 	appendLimits := func(limits []mistralLimitWire) error {
 		for _, l := range limits {
-			if !mistralLimitApplies(l) {
+			if !spec.limitApplies(l) {
 				continue
 			}
 			if (l.Used != nil && !finiteNonNegative(*l.Used)) || (l.Amount != nil && !finiteNonNegative(*l.Amount)) {
-				return errors.New("mistral: spending limit values are invalid")
+				return errors.New(spec.errorPrefix + ": spending limit values are invalid")
 			}
 			// reached is authoritative when present; used > amount is
 			// treated as reached (fixed/non-resetting limits included).
@@ -659,14 +738,14 @@ func parseMistralSpendingLimits(body []byte) (mistralLimits, error) {
 			}
 			out.reached = out.reached || reached
 
-			period, err := mistralLimitPeriod(l)
+			period, err := mistralLimitPeriod(l, spec.errorPrefix)
 			if err != nil {
 				return err
 			}
 			if l.Amount == nil || *l.Amount <= 0 {
 				continue // nothing numeric to publish for this limit
 			}
-			w := QuotaWindow{Name: mistralLimitWindowName, Limit: l.Amount, Period: period}
+			w := QuotaWindow{Name: spec.limitWindowName, Limit: l.Amount, Period: period}
 			if l.Used != nil {
 				w.Used = l.Used
 				p := clampRange(*l.Used / *l.Amount * 100, 0, 100)
