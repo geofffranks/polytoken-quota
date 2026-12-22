@@ -234,7 +234,9 @@ func (s DiagnosticSnapshot) MergedStatusView() MergedStatusReport {
 		}
 		if len(provider.Windows) > 0 {
 			row.Windows = cloneWindows(provider.Windows)
-			if provider.Adapter == "mistral" {
+			// Mistral-family adapters mirror the Mistral Studio console's
+			// one-decimal usage display; the underlying state keeps full precision.
+			if provider.Adapter == "mistral" || provider.Adapter == "mistral-vibe" {
 				for i, w := range row.Windows {
 					if w.UsagePercent != nil {
 						pct := math.Round(*w.UsagePercent*10) / 10
