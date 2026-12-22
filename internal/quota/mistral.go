@@ -135,6 +135,11 @@ type MistralSource struct {
 	Credentials CredentialResolver
 	Evidence    *EvidenceRegistry
 	Now         func() time.Time
+
+	// spec selects the billing family this source observes: the API family
+	// (mistral adapter) or the Vibe family (mistral-vibe adapter). Nil/zero
+	// defaults to the API family for hand-constructed sources.
+	spec mistralBillingSpec
 }
 
 // NewMistralSource constructs a source consulting the supplied release-owned
@@ -149,6 +154,7 @@ func NewMistralSource(mappingID string, client *BoundedClient, creds CredentialR
 		Credentials: creds,
 		Evidence:    reg,
 		Now:         func() time.Time { return now },
+		spec:        mistralAPISpec,
 	}
 }
 
@@ -159,6 +165,15 @@ func (m *MistralSource) now() time.Time {
 		return m.Now()
 	}
 	return time.Now()
+}
+
+// billingSpec returns the source's billing family spec, defaulting to the
+// API family when the source was built without one.
+func (m *MistralSource) billingSpec() mistralBillingSpec {
+	if m.spec.providerName == "" {
+		return mistralAPISpec
+	}
+	return m.spec
 }
 
 // cleanMistralKey trims whitespace and strips one layer of matching
@@ -179,11 +194,12 @@ func cleanMistralKey(v string) string {
 // must have fresh evidence, per the adapter's contract metadata. Absent or
 // incomplete evidence fails closed with the registry's sanitized diagnostic.
 func (m *MistralSource) Status() SupportStatus {
-	def, ok := AdapterDefinitionFor(mistralProviderName)
+	name := m.billingSpec().providerName
+	def, ok := AdapterDefinitionFor(name)
 	if !ok {
 		return SupportStatus{
 			Supported: false,
-			Reason:    "provider " + mistralProviderName + " has no recorded contract evidence; record evidence before enabling",
+			Reason:    "provider " + name + " has no recorded contract evidence; record evidence before enabling",
 		}
 	}
 	return SupportFromAdapter(def, m.Evidence, m.now())
@@ -199,13 +215,13 @@ func (m *MistralSource) Fetch(ctx context.Context) (QuotaSnapshot, error) {
 		return m.fail(st.Reason), errors.New(st.Reason)
 	}
 	if m.Client == nil || m.Credentials == nil {
-		msg := "mistral: adapter is not configured"
+		msg := m.billingSpec().errorPrefix + ": adapter is not configured"
 		return m.fail(msg), errors.New(msg)
 	}
 	key, err := m.Credentials.Resolve(CredentialRef{Kind: CredentialEnv, Locator: mistralAPIKeyEnv})
 	key = cleanMistralKey(key)
 	if err != nil || key == "" {
-		msg := "mistral: could not resolve MISTRAL_API_KEY"
+		msg := m.billingSpec().errorPrefix + ": could not resolve MISTRAL_API_KEY"
 		return m.fail(msg), errors.New(msg)
 	}
 	checkedAt := m.now()
@@ -237,13 +253,14 @@ func (m *MistralSource) fetchBudget(ctx context.Context, key string) (mistralBud
 	if err != nil {
 		return mistralBudget{}, errors.New(SanitizeError(err))
 	}
-	if msg := mistralHTTPError(resp.StatusCode); msg != "" {
+	spec := m.billingSpec()
+	if msg := mistralHTTPError(resp.StatusCode, spec.errorPrefix); msg != "" {
 		return mistralBudget{}, errors.New(msg)
 	}
 	if len(resp.Body) == 0 {
-		return mistralBudget{}, errors.New("mistral: budget response is empty")
+		return mistralBudget{}, errors.New(spec.errorPrefix + ": budget response is empty")
 	}
-	return parseMistralBudget(resp.Body)
+	return parseBudgetSection(resp.Body, spec)
 }
 
 // fetchSpendingLimits performs the bounded spending-limits GET and decodes
@@ -260,28 +277,30 @@ func (m *MistralSource) fetchSpendingLimits(ctx context.Context, key string) (mi
 	if err != nil {
 		return mistralLimits{}, errors.New(SanitizeError(err))
 	}
-	if msg := mistralHTTPError(resp.StatusCode); msg != "" {
+	spec := m.billingSpec()
+	if msg := mistralHTTPError(resp.StatusCode, spec.errorPrefix); msg != "" {
 		return mistralLimits{}, errors.New(msg)
 	}
 	if len(resp.Body) == 0 {
-		return mistralLimits{}, errors.New("mistral: spending limits response is empty")
+		return mistralLimits{}, errors.New(spec.errorPrefix + ": spending limits response is empty")
 	}
-	return parseMistralSpendingLimits(resp.Body)
+	return parseSpendingLimitsSection(resp.Body, spec)
 }
 
 // mistralHTTPError maps non-2xx statuses to sanitized, adapter-owned
-// messages. Status codes only — never raw bodies or headers.
-func mistralHTTPError(statusCode int) string {
+// messages carrying the observing adapter's prefix. Status codes only —
+// never raw bodies or headers.
+func mistralHTTPError(statusCode int, errorPrefix string) string {
 	if statusCode >= 200 && statusCode < 300 {
 		return ""
 	}
 	switch statusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "mistral: authentication failed; check MISTRAL_API_KEY"
+		return errorPrefix + ": authentication failed; check MISTRAL_API_KEY"
 	case http.StatusTooManyRequests:
-		return "mistral: billing endpoint rate limited (HTTP 429); retry on the next scheduled check"
+		return errorPrefix + ": billing endpoint rate limited (HTTP 429); retry on the next scheduled check"
 	}
-	return fmt.Sprintf("mistral: billing endpoint error (HTTP %d)", statusCode)
+	return fmt.Sprintf("%s: billing endpoint error (HTTP %d)", errorPrefix, statusCode)
 }
 
 // mistralBudget is the decoded budget section. exhausted reports an included
@@ -394,6 +413,9 @@ const mistralBudgetPercentTolerance = 0.05
 // which budget envelope and blocked field to decode, the adapter-fixed window
 // names, which spending limits apply, and the sanitized error prefix.
 type mistralBillingSpec struct {
+	// providerName is the adapter's registered provider name; it keys the
+	// evidence registry and the adapter definition lookup.
+	providerName string
 	// errorPrefix is the sanitized diagnostic prefix, without the colon.
 	errorPrefix string
 	// budgetKey selects the budget envelope field ("api_budget" or
@@ -413,6 +435,7 @@ type mistralBillingSpec struct {
 // mistralAPISpec is the mistral adapter's API-key family: the historical
 // behavior of this file, with byte-identical assembled messages.
 var mistralAPISpec = mistralBillingSpec{
+	providerName:     "mistral",
 	errorPrefix:      "mistral",
 	budgetKey:        "api_budget",
 	blockedKey:       "api",

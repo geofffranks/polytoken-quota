@@ -414,6 +414,22 @@ var builtInAdapters = []AdapterDefinition{
 			return NewMistralSource(id, client, creds, reg, now)
 		},
 	},
+	{
+		Name:             mistralVibeProviderName,
+		ProviderOnlyOnly: true,
+		// The Vibe family mirrors the mistral adapter's contract structure:
+		// both Beta Billing contracts are mandatory everywhere, with the
+		// budget contract as the registry default and spending limits as
+		// the named second contract. Records are keyed by this adapter's
+		// provider name, so the two families never share evidence.
+		Contracts: []AdapterContract{
+			{Evidence: MistralVibeBudgetEvidence, SupportRequired: true, ReleaseRequired: true},
+			{ContractID: MistralVibeSpendingLimitsContract, Evidence: MistralVibeSpendingLimitsEvidence, SupportRequired: true, ReleaseRequired: true},
+		},
+		New: func(id string, client *BoundedClient, creds CredentialResolver, _ float64, reg *EvidenceRegistry, now time.Time) QuotaSource {
+			return NewMistralVibeSource(id, client, creds, reg, now)
+		},
+	},
 }
 
 // AdapterDefinitions returns the built-in adapter definitions in stable name
