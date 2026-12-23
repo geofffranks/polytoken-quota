@@ -430,7 +430,7 @@ route projections:
 }
 ```
 
-It is published only after a committed provider-field change; conflict, failed
+It is published only after a committed provider-field change; failed
 validation, recovery without a new edit, and no-edit reconciliation do not
 produce a change notice. The existing schema-v1 route payload below is retained
 for legacy policies.

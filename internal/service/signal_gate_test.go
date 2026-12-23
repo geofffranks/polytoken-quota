@@ -288,7 +288,7 @@ func TestPlanProviderGateSignalDecisionTable(t *testing.T) {
 		own      map[string]state.ProviderOwnership
 		verdicts map[string]routing.SignalGateVerdict
 		// expectations
-		disable, restore, conflict bool
+		disable, restore bool
 		claim                      *state.ProviderOwnership // expected published claim
 		claimGone                  bool
 		wantAction                 string
@@ -316,12 +316,12 @@ func TestPlanProviderGateSignalDecisionTable(t *testing.T) {
 			wantAction: GateActionHeld,
 		},
 		{
-			name:  "operator re-enable over a signal claim conflicts",
+			name:  "operator re-enable over a signal claim re-disables",
 			modes: normal, cfg: configTrue,
 			own:        map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisSignal, Threshold: 0.0, EngagedRevision: 4}},
 			verdicts:   hot,
-			conflict:   true,
-			wantAction: GateActionConflict,
+			disable:    true,
+			wantAction: GateActionDisabled,
 		},
 		{
 			name:  "surplus signal releases the signal claim by restoring the baseline",
@@ -370,9 +370,6 @@ func TestPlanProviderGateSignalDecisionTable(t *testing.T) {
 			}
 			if tc.restore != (len(plan.Restores) == 1) {
 				t.Fatalf("restores=%v want restore=%v", plan.Restores, tc.restore)
-			}
-			if tc.conflict != (len(plan.Conflicts) == 1) {
-				t.Fatalf("conflicts=%v want conflict=%v", plan.Conflicts, tc.conflict)
 			}
 			if tc.claim != nil {
 				got, ok := plan.PublishedOwnership["gp"]

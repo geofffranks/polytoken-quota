@@ -32,9 +32,14 @@ const (
 	GateActionRestored  = "restored"  // the operator baseline was restored (claim released with an edit)
 	GateActionReleased  = "released"  // the claim was released without an edit (live field already matches)
 	GateActionPoolSkip  = "pool-skip" // signal evidence gated the provider but the pool rule suppressed the axis
-	GateActionConflict  = "conflict"  // an operator edit diverges from the held claim
 	GateActionUnchanged = "unchanged" // nothing to do for this provider
 )
+
+// operatorEditOverriddenDetail is the sanitized detail for rows where an
+// operator's hand-edit to a managed field lost to a held claim: the gate
+// re-applied its held value (or restored the recorded baseline) in place of
+// the edit.
+const operatorEditOverriddenDetail = "operator edit overridden by the held claim"
 
 // ProviderGateSummary is one enrolled provider's sanitized gate decision for
 // the outcome and verbose-trace channel: what the pass did (or deliberately

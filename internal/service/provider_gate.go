@@ -36,7 +36,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -79,10 +78,6 @@ type providerGatePlan struct {
 	// publish: the observed claims (never new claims, never releases) with
 	// conflict markers refreshed from live evidence.
 	RefusalOwnership map[string]state.ProviderOwnership
-	// Conflicts lists providers whose quota-owned expectation no longer
-	// matches the live field because of an operator edit. They are reported
-	// pending and never overwritten.
-	Conflicts []string
 	// PoolSkips lists the balance groups whose pace axis was skipped this
 	// pass by the all-hot pool rule, sorted.
 	PoolSkips []string
@@ -242,19 +237,6 @@ func (c *Coordinator) runProviderGate(ctx context.Context, desired policy.Desire
 			}
 		}
 	}()
-
-	if len(plan.Conflicts) > 0 {
-		// An operator edit diverged from a held claim: report pending and
-		// publish nothing. Claims stay held (with refreshed conflict markers
-		// persisted via RefusalOwnership); quota never writes around an
-		// operator's change.
-		quoted := make([]string, 0, len(plan.Conflicts))
-		for _, id := range plan.Conflicts {
-			quoted = append(quoted, fmt.Sprintf("%q", sanitizeFailure(id)))
-		}
-		globalPending("conflict", fmt.Errorf("service: provider gating pending on operator edit conflict for %s; no provider field was changed", strings.Join(quoted, ", ")))
-		return res
-	}
 
 	c.step("evaluate-provider-gate")
 	candidate, evalRefusal := c.evaluateProviderGate(ctx, desired, targets, snapshots, plan, revision, keepStaging)
@@ -421,8 +403,10 @@ func (c *Coordinator) publishProviderGate(ctx context.Context, desired policy.De
 // (unchanged); then the signal axis — fresh use-it-or-lose-it evidence at or
 // below the configured threshold that survived the all-hot pool rule — gates
 // with a signal-attributed claim; then the normal branch restores only a
-// quota-owned baseline. An operator edit that diverges from a held claim is a
-// conflict: reported pending, never overwritten, no forced value. When the
+// quota-owned baseline. An operator edit that diverges from a held claim
+// loses: the gate re-applies its held value in place of the edit and the
+// claim machine (baseline, axis attribution, release paths) stays intact;
+// the hand-edited managed field is not preserved. When the
 // live field already equals the recorded baseline exactly, the claim is
 // released without an edit — the operator restored it themselves. Because a
 // signal gate holds only while its evidence stays fresh and at/below
@@ -551,14 +535,15 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 			if owned && !(lf.present && !lf.value) {
 				// Quota holds an expected-off claim but the live field moved
 				// (enabled true, or the key was removed — absence enables).
-				// Report pending; never re-disable, never overwrite.
-				plan.Conflicts = append(plan.Conflicts, id)
-				plan.Changed = plan.Changed || !record.Conflict
-				record.Conflict = true
-				claimTarget(false)[id] = record
-				claimTarget(true)[id] = record
-				summary.Action = GateActionConflict
-				summary.Detail = "operator edit diverges from the held claim"
+				// The operator edit loses: re-apply the held-off value in
+				// place of the edit and keep the claim (and its recorded
+				// operator baseline) exactly as it was.
+				plan.Disables = append(plan.Disables, id)
+				off := false
+				plan.Edits = append(plan.Edits, providerFieldEdit(id, &off, false))
+				plan.Changed = true
+				summary.Action = GateActionDisabled
+				summary.Detail = operatorEditOverriddenDetail
 				appendSummary()
 				continue
 			}
@@ -604,14 +589,14 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 			summary.Axis = state.OwnershipAxisSignal
 			if owned && !(lf.present && !lf.value) {
 				// The operator re-enabled a provider a signal claim holds off:
-				// identical conflict handling to the durable axes.
-				plan.Conflicts = append(plan.Conflicts, id)
-				plan.Changed = plan.Changed || !record.Conflict
-				record.Conflict = true
-				claimTarget(false)[id] = record
-				claimTarget(true)[id] = record
-				summary.Action = GateActionConflict
-				summary.Detail = "operator edit diverges from the held claim"
+				// the edit loses, exactly as on the durable axes — re-apply
+				// the held-off value and keep the signal claim intact.
+				plan.Disables = append(plan.Disables, id)
+				off := false
+				plan.Edits = append(plan.Edits, providerFieldEdit(id, &off, false))
+				plan.Changed = true
+				summary.Action = GateActionDisabled
+				summary.Detail = operatorEditOverriddenDetail
 				appendSummary()
 				continue
 			}
@@ -726,14 +711,19 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 			continue
 		}
 		// Operator moved the field somewhere the recorded baseline does not
-		// describe: report pending, restore nothing, force nothing.
-		plan.Conflicts = append(plan.Conflicts, id)
-		plan.Changed = plan.Changed || !record.Conflict
-		record.Conflict = true
-		claimTarget(false)[id] = record
-		claimTarget(true)[id] = record
-		summary.Action = GateActionConflict
-		summary.Detail = "operator edit diverges from the held claim"
+		// describe: the edit loses — restore the recorded baseline in its
+		// original shape and release the claim.
+		if record.BaselinePresent {
+			v := record.BaselineValue
+			plan.Edits = append(plan.Edits, providerFieldEdit(id, &v, false))
+		} else {
+			plan.Edits = append(plan.Edits, providerFieldEdit(id, nil, true))
+		}
+		plan.Restores = append(plan.Restores, providerRestore{ID: id, RestorePresent: record.BaselinePresent, RestoreValue: record.BaselineValue})
+		delete(plan.PublishedOwnership, id)
+		plan.Changed = true
+		summary.Action = GateActionRestored
+		summary.Detail = operatorEditOverriddenDetail
 		appendSummary()
 	}
 	return plan, nil

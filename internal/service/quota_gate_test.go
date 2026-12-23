@@ -60,7 +60,7 @@ func TestPlanProviderGateQuotaGateExemption(t *testing.T) {
 		cfg    []byte
 		own    map[string]state.ProviderOwnership
 		// expectations
-		wantDisable, wantRestore, wantConflict, claimReleased bool
+		wantDisable, wantRestore, claimReleased bool
 		wantClaim                                             *state.ProviderOwnership
 		wantAction                                            string
 	}{
@@ -90,14 +90,13 @@ func TestPlanProviderGateQuotaGateExemption(t *testing.T) {
 			wantAction:    GateActionReleased,
 		},
 		{
-			name:         "operator divergence from a held claim still reports conflict",
-			exempt:       true,
-			ps:           exhaustedAxes,
-			cfg:          configTrue,
-			own:          map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 4}},
-			wantConflict: true,
-			wantClaim:    &state.ProviderOwnership{BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, Conflict: true, EngagedRevision: 4},
-			wantAction:   GateActionConflict,
+			name:        "operator divergence from an exempt provider's held claim restores the baseline",
+			exempt:      true,
+			ps:          exhaustedAxes,
+			cfg:         configTrue,
+			own:         map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 4}},
+			wantRestore: true, claimReleased: true,
+			wantAction: GateActionRestored,
 		},
 		{
 			name:        "manual disable still plans the disable for an exempt provider",
@@ -163,9 +162,6 @@ func TestPlanProviderGateQuotaGateExemption(t *testing.T) {
 			}
 			if tc.wantRestore != (len(plan.Restores) == 1) {
 				t.Fatalf("restores=%v want restore=%v", plan.Restores, tc.wantRestore)
-			}
-			if tc.wantConflict != (len(plan.Conflicts) == 1) {
-				t.Fatalf("conflicts=%v want conflict=%v", plan.Conflicts, tc.wantConflict)
 			}
 			if tc.claimReleased {
 				if _, held := plan.PublishedOwnership["gp"]; held {

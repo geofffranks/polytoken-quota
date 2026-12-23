@@ -299,22 +299,22 @@ func TestPlanProviderGateDecisionTable(t *testing.T) {
 		cfg  []byte
 		own  map[string]state.ProviderOwnership
 		// expectations
-		disable, restore, conflict bool
+		disable, restore bool
 		claim                      *state.ProviderOwnership // expected new/released claim on publish
 		claimReleased              bool
 	}{
-		{"reserve absent key gates off and claims absent baseline", reserve, configAbsent, nil, true, false, false, &state.ProviderOwnership{BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
-		{"reserve true gates off and claims true baseline", reserve, configTrue, nil, true, false, false, &state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
-		{"reserve explicit false edits nothing and claims nothing", reserve, configFalse, nil, false, false, false, nil, false},
-		{"disabled true gates off", disabled, configTrue, nil, true, false, false, &state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 3}, false},
-		{"normal owned claim restores absent baseline by removing key", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true}}, false, true, false, nil, true},
-		{"normal owned claim restores explicit false baseline by writing false", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: false, Owned: true}}, false, true, false, nil, true},
-		{"normal owned claim restores true baseline", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, false, true, false, nil, true},
-		{"normal owned claim with operator-restored exact baseline releases without edit", normal, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, false, false, false, nil, true},
-		{"normal owned claim with changed operator value conflicts", normal, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true}}, false, false, true, nil, false},
-		{"reserve owned claim with operator re-enable conflicts", reserve, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, false, false, true, nil, false},
-		{"reserve owned claim intact with stale conflict marker clears it", reserve, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Conflict: true}}, false, false, false, nil, false},
-		{"normal no claim never touches the field", normal, configTrue, nil, false, false, false, nil, false},
+		{"reserve absent key gates off and claims absent baseline", reserve, configAbsent, nil, true, false, &state.ProviderOwnership{BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
+		{"reserve true gates off and claims true baseline", reserve, configTrue, nil, true, false, &state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
+		{"reserve explicit false edits nothing and claims nothing", reserve, configFalse, nil, false, false, nil, false},
+		{"disabled true gates off", disabled, configTrue, nil, true, false, &state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 3}, false},
+		{"normal owned claim restores absent baseline by removing key", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true}}, false, true, nil, true},
+		{"normal owned claim restores explicit false baseline by writing false", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: false, Owned: true}}, false, true, nil, true},
+		{"normal owned claim restores true baseline", normal, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, false, true, nil, true},
+		{"normal owned claim with operator-restored exact baseline releases without edit", normal, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, false, false, nil, true},
+		{"normal owned claim with changed operator value restores the baseline", normal, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true}}, false, true, nil, true},
+		{"reserve owned claim with operator re-enable re-disables", reserve, configTrue, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}}, true, false, nil, false},
+		{"reserve owned claim intact with stale conflict marker clears it", reserve, configFalse, map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Conflict: true}}, false, false, nil, false},
+		{"normal no claim never touches the field", normal, configTrue, nil, false, false, nil, false},
 	}
 
 	for _, tc := range cases {
@@ -329,9 +329,6 @@ func TestPlanProviderGateDecisionTable(t *testing.T) {
 			}
 			if tc.restore != (len(plan.Restores) == 1) {
 				t.Fatalf("restores=%v want restore=%v", plan.Restores, tc.restore)
-			}
-			if tc.conflict != (len(plan.Conflicts) == 1) {
-				t.Fatalf("conflicts=%v want conflict=%v", plan.Conflicts, tc.conflict)
 			}
 			if tc.claim != nil {
 				got, ok := plan.PublishedOwnership["gp"]
@@ -620,7 +617,7 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 
 // --- AC.2: operator edits and stale evidence --------------------------------
 
-func TestProviderGateOperatorEditConflict(t *testing.T) {
+func TestProviderGateOperatorEditOverridden(t *testing.T) {
 	f := newGateFixture(t, []string{"gp"}, nil)
 	f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "false"}))
 	// Quota holds an expected-off claim; the operator re-enables the provider.
@@ -629,27 +626,20 @@ func TestProviderGateOperatorEditConflict(t *testing.T) {
 	f.writeGlobalConfig(globalConfigWith(nil)) // operator edit: back to true
 
 	out := f.coordinator().Reconcile(context.Background(), false, false, false)
-	if !out.Accepted || out.PendingCount() != 1 {
-		t.Fatalf("out=%+v want one pending conflict", out)
+	if !out.Accepted || out.PendingCount() != 0 {
+		t.Fatalf("out=%+v want a clean reconcile that overrides the edit", out)
 	}
-	if got := f.readGlobalConfig(); got != globalConfigWith(nil) {
-		t.Fatal("operator edit was overwritten")
+	if got := f.readGlobalConfig(); got != globalConfigWith(map[string]string{"gp": "false"}) {
+		t.Fatal("held claim did not re-apply its held-off value over the operator edit")
 	}
 	st := f.loadState()
 	own := st.ProviderOwnership["gp"]
-	if !own.Owned || !own.Conflict || !own.BaselinePresent || !own.BaselineValue {
-		t.Fatalf("ownership=%+v want held claim with conflict marker", own)
-	}
-	if f.journalExists() {
-		t.Fatal("journal written for a refused publication")
-	}
-	if got := len(st.EventHistory.Events); got != 0 {
-		t.Fatalf("durable events=%d want 0 on refusal", got)
+	if !own.Owned || own.Conflict || !own.BaselinePresent || !own.BaselineValue {
+		t.Fatalf("ownership=%+v want intact claim without conflict marker", own)
 	}
 
-	// The operator restores the owned expectation: the conflict clears, the
-	// claim holds, and no edit is made (the field already matches).
-	f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "false"}))
+	// The operator restores the held-off value: the claim holds and no edit
+	// is made (the field already matches).
 	out = f.coordinator().Reconcile(context.Background(), false, false, false)
 	if !out.Accepted || out.PendingCount() != 0 {
 		t.Fatalf("out=%+v want clean reconcile after operator resolves", out)
@@ -680,29 +670,26 @@ func TestProviderGateAbsentBaselineAndStaleEvidence(t *testing.T) {
 		}
 	})
 
-	t.Run("a stale claim whose operator added an enabled key conflicts without a forced restore", func(t *testing.T) {
+	t.Run("a stale claim whose operator added an enabled key restores the recorded absent baseline", func(t *testing.T) {
 		// The claim from an earlier episode records an ABSENT baseline, so the
 		// field should be off-by-removal while the claim is held. The operator
-		// has since added `enabled: true` explicitly — a divergence the gate
-		// can see: report pending, never write, never force.
+		// has since added `enabled: true` explicitly — the edit loses: the
+		// gate restores the recorded baseline by removing the key.
 		f := newGateFixture(t, []string{"gp"}, nil)
 		f.writeGlobalConfig(globalConfigWith(nil))
 		f.seedState(11, map[string]state.ProviderState{"gp": {Quota: state.QuotaNormal, Availability: state.Available}},
 			map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true}})
 
 		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 1 {
-			t.Fatalf("out=%+v want pending conflict on stale evidence", out)
+		if !out.Accepted || out.PendingCount() != 0 {
+			t.Fatalf("out=%+v want a clean restore overriding the edit", out)
 		}
-		if got := f.readGlobalConfig(); got != globalConfigWith(nil) {
-			t.Fatal("stale-evidence conflict rewrote the operator's added key")
+		want := strings.Replace(globalConfigWith(map[string]string{"gp": "false"}), "    enabled: false\n", "", 1)
+		if got := f.readGlobalConfig(); got != want {
+			t.Fatalf("absent baseline not restored over the operator's added key:\n%s", got)
 		}
-		own := f.loadState().ProviderOwnership["gp"]
-		if !own.Owned || !own.Conflict {
-			t.Fatalf("ownership=%+v want conflict recorded", own)
-		}
-		if f.journalExists() {
-			t.Fatal("journal written for a refused publication")
+		if _, held := f.loadState().ProviderOwnership["gp"]; held {
+			t.Fatal("claim not released after the restore")
 		}
 	})
 }
@@ -1161,7 +1148,7 @@ func TestProviderGateRepublishesLostNotice(t *testing.T) {
 		}
 	})
 
-	t.Run("conflict marker movement preserves matching notice debt", func(t *testing.T) {
+	t.Run("override pass with matching debt keeps the debt", func(t *testing.T) {
 		f := newGateFixture(t, []string{"gp"}, nil)
 		f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "true"}))
 		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}},
@@ -1172,11 +1159,18 @@ func TestProviderGateRepublishesLostNotice(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 1 {
-			t.Fatalf("out=%+v want conflict-only pass", out)
+		if !out.Accepted || out.PendingCount() != 0 {
+			t.Fatalf("out=%+v want an accepted override pass", out)
 		}
-		if got := f.loadState().PendingProviderNotice; !reflect.DeepEqual(got, st.PendingProviderNotice) {
-			t.Fatalf("conflict-only pass changed matching debt: %+v", got)
+		// The fresh override edit (gp disabled) takes precedence in the
+		// published notice; the older matching debt is superseded.
+		doc := readGateNotice(t, f.desired.Operational.NoticePath)
+		want := []notice.ProviderState{{ID: "gp", Enabled: false}}
+		if !reflect.DeepEqual(doc.Providers, want) {
+			t.Fatalf("notice providers=%+v want %+v", doc.Providers, want)
+		}
+		if got := f.loadState().PendingProviderNotice; got != nil {
+			t.Fatalf("notice debt not cleared after confirmed publication: %+v", got)
 		}
 	})
 
