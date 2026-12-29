@@ -97,6 +97,41 @@ func TestSinglePublishModeNoopAndStaleClaim(t *testing.T) {
 	}
 }
 
+func TestSinglePublishReadOnlyMode(t *testing.T) {
+	root := t.TempDir()
+	live := filepath.Join(root, "config.yaml")
+	staged := filepath.Join(t.TempDir(), "config.yaml")
+	old, next := []byte("enabled: true\n"), []byte("enabled: false\n")
+	if err := os.WriteFile(live, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(live, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, next, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := Publisher{State: state.Store{Path: filepath.Join(t.TempDir(), "state.json")}}
+	_, err := p.ApplyUnderLock(context.Background(), Transaction{
+		Next: state.State{Revision: 1}, TargetID: "global", ManagedRoot: root,
+		Replacement: &Replacement{LivePath: live, TempPath: staged, OldHash: sha256Bytes(old), NewHash: sha256Bytes(next), Mode: 0o400},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(live)
+	if err != nil || string(got) != string(next) {
+		t.Fatalf("live=%q err=%v", got, err)
+	}
+	info, err := os.Stat(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("mode=%o, want 400", info.Mode().Perm())
+	}
+}
+
 func TestSinglePublishClaimBeforeRename(t *testing.T) {
 	root := t.TempDir()
 	live := filepath.Join(root, "config.yaml")

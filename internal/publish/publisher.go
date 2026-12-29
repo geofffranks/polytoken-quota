@@ -120,12 +120,16 @@ func (p Publisher) prepareOne(root string, r *Replacement, data []byte) error {
 	if err := fs.WriteFile(r.TempPath, data, r.Mode.Perm()); err != nil {
 		return errStep(stepTempWrite, err)
 	}
-	return p.fsyncPath(r.TempPath, stepTempFsync)
+	return p.fsyncPath(r.TempPath, stepTempFsync, r.Mode.Perm())
 }
 
-func (p Publisher) fsyncPath(path, step string) error {
+func (p Publisher) fsyncPath(path, step string, mode os.FileMode) error {
 	f, err := p.fs().Open(path)
 	if err != nil {
+		return errStep(step, err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
 		return errStep(step, err)
 	}
 	if err := p.hook(step); err != nil {

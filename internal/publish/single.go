@@ -34,11 +34,6 @@ func (p Publisher) applySingle(_ context.Context, tx Transaction) (state.State, 
 		return last, err
 	}
 	r.TempPath = temp.Name()
-	if err := temp.Chmod(r.Mode.Perm()); err != nil {
-		_ = temp.Close()
-		_ = p.fs().RemoveAll(r.TempPath)
-		return last, err
-	}
 	if err := temp.Close(); err != nil {
 		_ = p.fs().RemoveAll(r.TempPath)
 		return last, err
