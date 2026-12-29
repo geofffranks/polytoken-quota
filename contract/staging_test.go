@@ -74,35 +74,29 @@ func splitPath(s string) []string {
 	return append(out, s[start:])
 }
 
-// TestContractStagingFoldsLayers builds a candidate from the global + registered
-// project fixtures and asserts project precedence and effective definitions.
-func TestContractStagingFoldsLayers(t *testing.T) {
+// TestContractStagingGlobal verifies the complete global validation root.
+func TestContractStagingGlobal(t *testing.T) {
 	globalDir, _ := filepath.Abs(fixtureDir(t, "global"))
-	projectDir, _ := filepath.Abs(fixtureDir(t, "project", ".polytoken"))
-	res := target.Resolved{
-		ID:            "project",
-		CanonicalRoot: projectDir,
-		Global:        false,
-	}
-	plan := reconcile.Plan{TargetID: "project"}
+	res := target.Resolved{ID: "global", CanonicalRoot: globalDir, Global: true}
+	plan := reconcile.Plan{TargetID: "global"}
 	b := staging.Builder{
 		TempRoot: t.TempDir(),
 		AuthMode: staging.AuthInert,
 		Sources:  staging.FSMaterializer{GlobalDir: globalDir},
 	}
-	c, err := b.Build(context.Background(), res, plan, nil)
+	c, err := b.Build(context.Background(), res, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Cleanup() })
 
 	cfg := loadConfig(t, c.ConfigDir)
-	// Project wins.
-	if got := configPath(t, cfg, "defaults.full"); got != "codex/gpt" {
-		t.Fatalf("defaults.full = %v want codex/gpt", got)
+	// Global defaults and model settings are retained.
+	if got := configPath(t, cfg, "defaults.full"); got != "zai/glm" {
+		t.Fatalf("defaults.full = %v want zai/glm", got)
 	}
-	if got := configPath(t, cfg, "models.codex/gpt.enabled"); got != false {
-		t.Fatalf("codex/gpt.enabled = %v want false (project override)", got)
+	if got := configPath(t, cfg, "models.codex/gpt.enabled"); got != true {
+		t.Fatalf("codex/gpt.enabled = %v want true", got)
 	}
 	// Global-only model retained.
 	if got := configPath(t, cfg, "models.zai/glm.enabled"); got != true {
@@ -117,7 +111,7 @@ func TestContractStagingFoldsLayers(t *testing.T) {
 		t.Fatalf("staged config still carries a synthetic secret (err=%v)", err)
 	}
 	// Both effective definitions present.
-	for _, rel := range []string{"subagents/global.md", "subagents/project.md"} {
+	for _, rel := range []string{"subagents/global.md"} {
 		if _, err := os.Stat(filepath.Join(c.ConfigDir, rel)); err != nil {
 			t.Fatalf("missing definition %s: %v", rel, err)
 		}
@@ -146,7 +140,7 @@ func TestContractStagingConflictingLiveIsolation(t *testing.T) {
 		AuthMode: staging.AuthInert,
 		Sources:  staging.FSMaterializer{GlobalDir: globalDir},
 	}
-	c, err := b.Build(context.Background(), res, reconcile.Plan{TargetID: "project"}, nil)
+	c, err := b.Build(context.Background(), res, reconcile.Plan{TargetID: "project"})
 	if err != nil {
 		t.Fatal(err)
 	}

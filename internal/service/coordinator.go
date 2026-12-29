@@ -1,23 +1,6 @@
 // Package service holds the Coordinator: the single CLI-facing mutator that
-// wires policy/state, reconciliation, staging, validation, publication, and
-// recovery into one common locked transaction path.
-//
-// Every mutating operation (Init, Reconcile, Set, Clear) goes
-// through Coordinator.transact with this exact order:
-//
-//  1. acquire the advisory lock
-//  2. recover any prior unfinished apply journal
-//  3. load and validate policy, state, and target sources
-//  4. compute the accepted next state revision in memory
-//  5. independently render, stage, and validate each target
-//  6. publish valid targets / record pending invalid targets
-//  7. atomically publish state (the commit record)
-//  8. release the lock
-//
-// Partial success: valid targets apply the accepted revision; invalid targets
-// remain last-known-good/pending at the same observed revision. Exit codes: 0
-// accepted + all applied, 2 accepted + one or more pending, 1 rejected/no
-// mutation.
+// wires policy/state, reconciliation, staging, validation, and publication
+// through a common locked transaction path.
 package service
 
 import (
@@ -64,16 +47,6 @@ type Coordinator struct {
 	// It is nil-safe: QuotaCheck reports an error when it is unset. Production
 	// wires the real adapter-backed poller; tests inject a fake.
 	QuotaPoller QuotaPoller
-	// JournalPath is the write-ahead apply journal path used by the doctor's
-	// quota inspector to detect an interrupted quota-check reconcile (a journal
-	// left on disk). It is nil-safe: when empty the reconcile-pending check is
-	// skipped.
-	JournalPath string
-	// BackupsPath is the bounded backup store root holding pre-apply backups
-	// of managed files. It is surfaced by the provider-only migration preview
-	// so rollback guidance can reference it. Nil-safe: when empty the preview
-	// omits the backup reference.
-	BackupsPath string
 	// tracer is the observability seam that records each transaction step. It
 	// is nil in production; tests inject a recording tracer.
 	tracer Tracer
@@ -144,16 +117,16 @@ type InitOptions struct {
 	ProviderOnly bool
 }
 
-// InitWithOptions classifies desired.yaml under the lock before state loading or
-// journal recovery. Plain init creates only when absent; forced init replaces
-// only an existing valid policy.
+// InitWithOptions classifies desired.yaml under the lock before state loading.
+// Plain init creates only when absent; forced init replaces only an existing
+// valid policy.
 func (c *Coordinator) InitWithOptions(ctx context.Context, opts InitOptions) Outcome {
 	return c.transact(ctx, txInit, transactionInput{Force: opts.Force, ProviderOnly: opts.ProviderOnly})
 }
 
 // Reconcile regenerates candidates from the current policy and persisted state.
 // With dryRun it reports managed-field diffs and validation intent without
-// mutating state or targets, while still locking and recovering first.
+// mutating state or targets, while still taking the transaction lock.
 // With verbose it populates each target outcome with a decision trace.
 func (c *Coordinator) Reconcile(ctx context.Context, dryRun, keepStaging, verbose bool) Outcome {
 	return c.transact(ctx, txReconcile, transactionInput{DryRun: dryRun, KeepStaging: keepStaging, Verbose: verbose})
@@ -199,10 +172,8 @@ func (c *Coordinator) QuotaCheck(ctx context.Context, provider string, reconcile
 
 // --- the common locked transaction path -------------------------------------
 
-// transact is the single entry point for every mutation. It acquires the lock,
-// performs init's policy preflight before state/recovery, recovers accepted
-// transactions, dispatches to the kind-specific handler, and releases the lock
-// on every return path.
+// transact acquires the lock, performs init's policy preflight, loads state,
+// and dispatches to the kind-specific handler before releasing the lock.
 func (c *Coordinator) transact(ctx context.Context, kind transactionKind, in transactionInput) Outcome {
 	c.step("lock")
 	unlock, err := c.Lock.Lock(ctx)
@@ -251,13 +222,7 @@ func (c *Coordinator) transact(ctx context.Context, kind transactionKind, in tra
 		return Outcome{Error: fmt.Errorf("service: load state: %w", err)}
 	}
 
-	c.step("recover")
-	recovered, err := c.Publish.Recover(ctx, loaded)
-	if err != nil {
-		return Outcome{Error: fmt.Errorf("service: recover journal: %w", err)}
-	}
-
-	out := c.dispatchTransact(ctx, recovered, in, kind, initExisting)
+	out := c.dispatchTransact(ctx, loaded, in, kind, initExisting)
 	// Release the advisory lock before post-commit on_change execution so
 	// slow operator-configured actions never hold off concurrent mutating
 	// commands past Operational.LockWait.
@@ -288,7 +253,7 @@ func (c *Coordinator) dispatchTransact(ctx context.Context, recovered state.Stat
 }
 
 // transactInit builds either a starter proposal or a forced import after the
-// locked preflight and recovery have completed. The opt-in provider-only form
+// locked preflight and state load have completed. The opt-in provider-only form
 // enrolls live provider IDs only: it never resolves or reconciles chain
 // targets, and a replacement migration preserves the operator's operational
 // section and the replaced legacy policy while surfacing the migration preview.
@@ -437,7 +402,7 @@ func (c *Coordinator) transactReconcile(ctx context.Context, recovered state.Sta
 		// Provider gating is the maintained provider-only reconcile: the
 		// dedicated gate path derives per-provider actions from the observed
 		// quota state, evaluates the combined changes safely, and publishes at
-		// most one global journal transaction. Legacy chain projection stays
+		// most one global publication. Legacy chain projection stays
 		// on the processTargets path below.
 		return c.transactProviderGateReconcile(ctx, recovered, in, desired)
 	}
@@ -474,7 +439,7 @@ func (c *Coordinator) transactReconcile(ctx context.Context, recovered state.Sta
 // transactManual resolves exact mapping IDs, applies one manual transition, and
 // reconciles all targets with the Set/Clear coarse trace. Under a provider-only
 // policy, enable/disable ride the dedicated provider toggle transaction (the
-// exact providers.<id>.enabled managed field, staged, validated, and journaled
+// exact providers.<id>.enabled managed field, staged, validated, and published
 // like the automatic provider gate), while reset keeps its unsupported result:
 // clearing every manual disable has no provider-only meaning.
 func (c *Coordinator) transactManual(ctx context.Context, recovered state.State, in transactionInput, kind transactionKind) Outcome {
@@ -547,10 +512,9 @@ func (c *Coordinator) transactManual(ctx context.Context, recovered state.State,
 	applyModelGroupsGuard(targets)
 	timeout := c.validationTimeout(desired)
 	c.step("publish-targets")
-	gp := c.globalPlan(desired, next, targets)
 	outcomes := make([]TargetOutcome, 0, len(targets))
 	for _, rt := range targets {
-		outcomes = append(outcomes, c.processOneTarget(ctx, desired, observed, next, rt, timeout, true, false, false, false, gp))
+		outcomes = append(outcomes, c.processOneTarget(ctx, desired, observed, next, rt, timeout, true, false, false, false))
 	}
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
@@ -609,10 +573,9 @@ func (c *Coordinator) transactSetClear(ctx context.Context, recovered state.Stat
 	// The coarse path reports a single reconcile and publish-targets step for
 	// the whole batch; processOneTarget emits no per-target steps (detailed=false).
 	c.step("publish-targets")
-	gp := c.globalPlan(desired, next, targets)
 	outcomes := make([]TargetOutcome, 0, len(targets))
 	for _, rt := range targets {
-		outcomes = append(outcomes, c.processOneTarget(ctx, desired, observed, next, rt, timeout, true, false, false, false, gp))
+		outcomes = append(outcomes, c.processOneTarget(ctx, desired, observed, next, rt, timeout, true, false, false, false))
 	}
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, outcomes)
@@ -641,25 +604,6 @@ func (c *Coordinator) reconcileAll(ctx context.Context, desired policy.Desired, 
 	next = c.retireSyntheticPendings(next)
 	// Init has no verbose flag: the coarse path never requests traces.
 	return next, c.processTargets(ctx, desired, prior, next, targets, publish, false)
-}
-
-// globalPlan renders the global target's plan once, for sharing the reconciled
-// global layer into project staging. It returns nil when there is no global
-// target or its plan cannot be rendered; project candidates then fall back to
-// the live global layer (pq-m4k9).
-func (c *Coordinator) globalPlan(desired policy.Desired, next state.State, targets []RegisteredTarget) *reconcile.Plan {
-	ranks, _ := ComputeRanking(desired, next, c.now())
-	for _, rt := range targets {
-		if !rt.Policy.Global {
-			continue
-		}
-		p, err := c.Builder.Build(desired, next, rt.Policy, ranks)
-		if err != nil {
-			return nil
-		}
-		return &p
-	}
-	return nil
 }
 
 // staleDisabledRefs scans a failed candidate's definition files for references
@@ -736,10 +680,9 @@ func (c *Coordinator) staleDisabledRefs(candidate staging.Candidate, desired pol
 func (c *Coordinator) processTargets(ctx context.Context, desired policy.Desired, prior, next state.State, targets []RegisteredTarget, publish bool, verbose bool, retain ...bool) []TargetOutcome {
 	keepStaging := len(retain) > 0 && retain[0]
 	timeout := c.validationTimeout(desired)
-	gp := c.globalPlan(desired, next, targets)
 	outcomes := make([]TargetOutcome, 0, len(targets))
 	for _, rt := range targets {
-		outcomes = append(outcomes, c.processOneTarget(ctx, desired, prior, next, rt, timeout, publish, true, keepStaging, verbose, gp))
+		outcomes = append(outcomes, c.processOneTarget(ctx, desired, prior, next, rt, timeout, publish, true, keepStaging, verbose))
 	}
 	return outcomes
 }
@@ -751,7 +694,7 @@ func (c *Coordinator) processTargets(ctx context.Context, desired policy.Desired
 // (render:/stage:/validate:/publish:/record-pending: suffixed with the target
 // id); the coarse Set/Clear path passes false so the whole batch reports only
 // the batch-level reconcile/publish-targets steps emitted by its caller.
-func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desired, prior, next state.State, rt RegisteredTarget, timeout time.Duration, publish, detailed, keepStaging, verbose bool, globalPlan *reconcile.Plan) TargetOutcome {
+func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desired, prior, next state.State, rt RegisteredTarget, timeout time.Duration, publish, detailed, keepStaging, verbose bool) TargetOutcome {
 	id := targetID(rt)
 	step := func(name string) {
 		if detailed {
@@ -769,8 +712,14 @@ func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desir
 		}
 		return out
 	}
+	configPath := filepath.Join(rt.Resolved.CanonicalRoot, "config.yaml")
+	original, err := os.ReadFile(configPath)
+	if err != nil {
+		step("record-pending")
+		return pendingOutcome(id, next.Revision, "stage", err)
+	}
 	step("stage")
-	candidate, err := c.Stage.Stage(ctx, rt.Resolved, plan, globalPlan)
+	candidate, err := c.Stage.Stage(ctx, rt.Resolved, plan)
 	if err != nil {
 		step("record-pending")
 		out := pendingOutcome(id, next.Revision, "stage", err)
@@ -779,6 +728,15 @@ func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desir
 			out.Trace = c.buildTraceSafe(desired, next, rt, ranks, rankingResult, plan)
 		}
 		return out
+	}
+	current, err := os.ReadFile(configPath)
+	if err != nil || !bytes.Equal(original, current) || candidate.SourceConfigHash != sha256.Sum256(original) {
+		_ = candidate.Cleanup()
+		if err == nil {
+			err = errors.New("global config changed during staging")
+		}
+		step("record-pending")
+		return pendingOutcome(id, next.Revision, "stage", err)
 	}
 	// Compute hash-based change qualification from the staged candidate before
 	// validation/publish. This is the preparation data used by history recording.
@@ -832,7 +790,15 @@ func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desir
 	}
 	if publish {
 		step("publish")
-		tx, err := c.buildTransaction(prior, next, rt, plan, candidate, prep)
+		current, err := os.ReadFile(configPath)
+		if err != nil || !bytes.Equal(original, current) {
+			if err == nil {
+				err = errors.New("global config changed during validation")
+			}
+			step("record-pending")
+			return pendingOutcome(id, next.Revision, "publish", err)
+		}
+		tx, err := c.buildTransaction(prior, next, rt, plan, candidate, sha256.Sum256(original))
 		if err != nil {
 			step("record-pending")
 			out := pendingOutcome(id, next.Revision, "publish", err)
@@ -843,11 +809,6 @@ func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desir
 			out.Prepare = prep
 			return out
 		}
-		// Runtime backup retention tracks the loaded policy: apply the
-		// policy-loaded operational.backup_count (omitted → default 1,
-		// explicit N → N) to the concrete publisher before this apply. The
-		// transaction lock is held, so no concurrent apply races the update.
-		c.applyBackupRetention(desired.Operational.BackupCount)
 		// ApplyUnderLock: the Coordinator already holds the transaction lock;
 		// the publisher must NOT re-acquire it (flock LOCK_EX is not re-entrant).
 		if _, err := c.Publish.ApplyUnderLock(ctx, tx); err != nil {
@@ -868,17 +829,6 @@ func (c *Coordinator) processOneTarget(ctx context.Context, desired policy.Desir
 	}
 	out.Prepare = prep
 	return out
-}
-
-// applyBackupRetention threads the policy-loaded backup retention into the
-// concrete publisher immediately before a locked apply. Publishers without
-// runtime-retargetable retention (test spies) are skipped via the interface
-// check; the setter clamps values below 1 to the minimum of 1, so a zero
-// operational section can never widen retention to unbounded.
-func (c *Coordinator) applyBackupRetention(count int) {
-	if setter, ok := c.Publish.(BackupLimitSetter); ok {
-		setter.SetBackupLimit(count)
-	}
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -955,23 +905,10 @@ func sortedTargetIDs(m map[string]state.TargetState) []string {
 	return ids
 }
 
-// buildTransaction constructs a publish.Transaction from the prepared plan's
-// changed files, mapped to their live and staged paths. When preparation is
-// available, its hash comparison is authoritative for deciding which files need
-// publication; without it, the equal-hash check below preserves the no-op
-// behavior. Temp paths read from the candidate's PublishDir — the real-content
-// copies with plan edits applied — so validation placeholders never reach live
-// files. Every retained replacement still gets its hashes and mode from
-// buildReplacement before the publisher performs the atomic rename.
-func (c *Coordinator) buildTransaction(prior, next state.State, rt RegisteredTarget, plan reconcile.Plan, candidate staging.Candidate, prep *PrepareResult) (publish.Transaction, error) {
-	var replacements []publish.Replacement
-	seen := map[string]bool{}
-	changedLive := map[string]bool{}
-	if prep != nil {
-		for _, r := range prep.Replacements {
-			changedLive[r.LivePath] = true
-		}
-	}
+// buildTransaction constructs the optional global replacement from the original
+// config hash and the real-content staged file, never validation placeholders.
+func (c *Coordinator) buildTransaction(prior, next state.State, rt RegisteredTarget, plan reconcile.Plan, candidate staging.Candidate, originalHash [32]byte) (publish.Transaction, error) {
+	var replacement *publish.Replacement
 	// SourceDir is the real-content publish dir; fall back to ConfigDir when
 	// the publish dir is empty (e.g. a plan with no edits, or an older
 	// candidate constructed without PublishDir).
@@ -980,41 +917,32 @@ func (c *Coordinator) buildTransaction(prior, next state.State, rt RegisteredTar
 		sourceDir = candidate.ConfigDir
 	}
 	for _, fe := range plan.Edits {
-		if seen[fe.File] {
+		if fe.File != "config.yaml" {
 			continue
 		}
-		seen[fe.File] = true
 		livePath := filepath.Join(rt.Resolved.CanonicalRoot, filepath.FromSlash(fe.File))
-		// BuildPrepareResult has already compared the staged bytes with the live
-		// bytes. When available, publish only the files it proved changed. The
-		// equal-hash check below remains a defense for callers without prep data.
-		if prep != nil && !changedLive[livePath] {
-			continue
-		}
 		tempPath := filepath.Join(sourceDir, filepath.FromSlash(fe.File))
 		r, err := buildReplacement(livePath, tempPath)
 		if err != nil {
 			return publish.Transaction{}, err
 		}
-		if r.OldHash == r.NewHash {
-			continue
+		r.OldHash = originalHash
+		if r.OldHash != r.NewHash {
+			replacement = &r
 		}
-		replacements = append(replacements, r)
+		break
 	}
 	return publish.Transaction{
-		Prior:        prior,
-		Next:         next,
-		TargetID:     targetID(rt),
-		ManagedRoot:  rt.Resolved.CanonicalRoot,
-		Replacements: replacements,
+		Prior:       prior,
+		Next:        next,
+		TargetID:    targetID(rt),
+		ManagedRoot: rt.Resolved.CanonicalRoot,
+		Replacement: replacement,
 	}, nil
 }
 
-// buildReplacement computes the hash and mode metadata for one managed file
-// replacement from its live and staged temp paths. Any failure to read the
-// staged temp file, or any live-file inspection error other than not-exist, is
-// returned rather than swallowed: a zero NewHash would otherwise surface later
-// as an opaque publisher hash-mismatch instead of the real filesystem error.
+// buildReplacement reads the staged hash and live file mode. The caller binds
+// OldHash to the original config used for planning.
 func buildReplacement(livePath, tempPath string) (publish.Replacement, error) {
 	r := publish.Replacement{LivePath: livePath, TempPath: tempPath, Mode: defaultReplacementMode}
 	// NewHash is the SHA-256 of the staged temp file the Builder wrote. This is
@@ -1025,17 +953,11 @@ func buildReplacement(livePath, tempPath string) (publish.Replacement, error) {
 		return publish.Replacement{}, fmt.Errorf("read staged file: %w", err)
 	}
 	r.NewHash = sha256.Sum256(data)
-	// OldHash and Mode come from the live file when it exists; on a first
-	// publish (no live file) OldHash stays the zero digest and Mode the default.
+	// Preserve the live file mode when it exists.
 	info, err := os.Stat(livePath)
 	switch {
 	case err == nil:
 		r.Mode = info.Mode()
-		live, err := os.ReadFile(livePath)
-		if err != nil {
-			return publish.Replacement{}, fmt.Errorf("read live file: %w", err)
-		}
-		r.OldHash = sha256.Sum256(live)
 	case os.IsNotExist(err):
 		// First publish: zero OldHash and the default mode.
 	default:

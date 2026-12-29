@@ -40,9 +40,8 @@ type ModelRef struct {
 	Suffix   string
 }
 
-// FieldEdit is one abstract managed-field change addressed at the key level. File is
-// the facet/subagent definition path for list edits, or configFile for global
-// config.yaml edits. Path addresses a key sequence (e.g. ["defaults","full"] or
+// FieldEdit is one abstract managed-field change addressed at the key level. File
+// is configFile for global config.yaml edits. Path addresses a key sequence (e.g. ["defaults","full"] or
 // ["models","codex/gpt-5.6-sol","enabled"]). Exactly one of Scalar, Sequence, or
 // Enabled carries the value; Remove signals that the key should be removed.
 type FieldEdit struct {
@@ -254,14 +253,8 @@ func Build(desired policy.Desired, observed state.State, target policy.Target, r
 	}
 
 	// Scalar config fields: write only the first survivor, never a fallback.
-	// When the target's composed config surface uses modelgroups, every
-	// tier-default write would produce a candidate Polytoken rejects (a legacy
-	// tier default cannot combine with an explicit model-group definition, and
-	// the staged merge composes the global and project layers), so those
-	// fields — including any routing-driven reorder of their first survivor —
-	// are left operator-owned and reported as skipped. The routing overlay can
-	// only surface in the plan through these fields or the definition files,
-	// and definitions keep working.
+	// A config using modelgroups cannot combine them with legacy tier defaults,
+	// so these fields remain operator-owned and are reported as skipped.
 	for _, sp := range []struct {
 		field string
 		path  []string
@@ -290,65 +283,31 @@ func Build(desired policy.Desired, observed state.State, target policy.Target, r
 		plan.Edits = append(plan.Edits, FieldEdit{File: configFile, Path: sp.path, Scalar: &v})
 	}
 
-	// Facet/subagent definitions: first survivor -> polytoken.model, rest ->
-	// polytoken.fallback_models; with no remaining survivor the fallback list is
-	// cleared so a disabled fallback cannot linger.
-	for _, def := range target.Definitions {
-		if len(def.Chain) == 0 {
-			continue
-		}
-		sv, err := survivors(def.Chain)
-		if err != nil {
-			return emptyPlan(target, observed), err
-		}
-		if len(sv) == 0 {
-			return emptyPlan(target, observed), EmptyChainError{TargetID: target.ID, File: def.Path, Field: "polytoken.model"}
-		}
-		primary := sv[0].ref.Spelling
-		plan.Edits = append(plan.Edits, FieldEdit{File: def.Path, Path: []string{"polytoken", "model"}, Scalar: &primary})
-		rest := make([]string, 0, len(sv)-1)
-		for _, s2 := range sv[1:] {
-			rest = append(rest, s2.ref.Spelling)
-		}
-		fb := FieldEdit{File: def.Path, Path: []string{"polytoken", "fallback_models"}}
-		if len(rest) > 0 {
-			fb.Sequence = rest
-		} else {
-			fb.Remove = true
-		}
-		plan.Edits = append(plan.Edits, fb)
-	}
-
 	// Baseline enable state for every managed model, deterministically ordered.
-	// The config.yaml models block is a global-layer concern only: polytoken's
-	// project config layer rejects models entries lacking a provider
-	// definition, so project targets never emit these edits (pq-m4k10).
-	if target.Global {
-		ids := make([]string, 0, len(desired.Providers))
-		for id := range desired.Providers {
-			ids = append(ids, string(id))
+	ids := make([]string, 0, len(desired.Providers))
+	for id := range desired.Providers {
+		ids = append(ids, string(id))
+	}
+	sort.Strings(ids)
+	for _, idStr := range ids {
+		id := policy.MappingID(idStr)
+		mapping := desired.Providers[id]
+		mode := MappingMode(desired, observed, id)
+		bases := make([]string, 0, len(mapping.Models))
+		for base := range mapping.Models {
+			bases = append(bases, base)
 		}
-		sort.Strings(ids)
-		for _, idStr := range ids {
-			id := policy.MappingID(idStr)
-			mapping := desired.Providers[id]
-			mode := MappingMode(desired, observed, id)
-			bases := make([]string, 0, len(mapping.Models))
-			for base := range mapping.Models {
-				bases = append(bases, base)
+		sort.Strings(bases)
+		for _, base := range bases {
+			enabled := false
+			if mode != state.ModeDisabled {
+				enabled = mapping.Models[base].Enabled
 			}
-			sort.Strings(bases)
-			for _, base := range bases {
-				enabled := false
-				if mode != state.ModeDisabled {
-					enabled = mapping.Models[base].Enabled
-				}
-				plan.Edits = append(plan.Edits, FieldEdit{
-					File:    configFile,
-					Path:    []string{"models", base, "enabled"},
-					Enabled: &enabled,
-				})
-			}
+			plan.Edits = append(plan.Edits, FieldEdit{
+				File:    configFile,
+				Path:    []string{"models", base, "enabled"},
+				Enabled: &enabled,
+			})
 		}
 	}
 

@@ -43,7 +43,7 @@ func TestBuildTransactionPublishesOnlyPreparedChanges(t *testing.T) {
 	mustWrite(t, changedLive, "old-config")
 	mustWrite(t, unchangedLive, "same-definition")
 	mustWrite(t, changedTemp, "new-config")
-	mustWrite(t, unchangedTemp, "same-definition")
+	mustWrite(t, unchangedTemp, "changed-definition")
 
 	plan := reconcile.Plan{Edits: []reconcile.FieldEdit{
 		{File: "config.yaml", Path: []string{"defaults", "full"}, Scalar: strPtr("codex/gpt")},
@@ -53,7 +53,7 @@ func TestBuildTransactionPublishesOnlyPreparedChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPrepareResult: %v", err)
 	}
-	prep := &prepValue
+	_ = prepValue
 	rt := RegisteredTarget{
 		Policy:   policy.Target{ID: "global", Global: true},
 		Resolved: target.Resolved{ID: "global", CanonicalRoot: root, Global: true},
@@ -61,16 +61,33 @@ func TestBuildTransactionPublishesOnlyPreparedChanges(t *testing.T) {
 	candidate := staging.Candidate{PublishDir: publishDir}
 
 	tx, err := (&Coordinator{}).buildTransaction(
-		state.State{Revision: 1}, state.State{Revision: 2}, rt, plan, candidate, prep,
+		state.State{Revision: 1}, state.State{Revision: 2}, rt, plan, candidate, sha256.Sum256([]byte("old-config")),
 	)
 	if err != nil {
 		t.Fatalf("buildTransaction: %v", err)
 	}
-	if len(tx.Replacements) != 1 {
-		t.Fatalf("got %d replacements, want 1: %+v", len(tx.Replacements), tx.Replacements)
+	if tx.Replacement == nil || tx.Replacement.LivePath != changedLive {
+		t.Fatalf("published replacement = %+v, want changed file %q", tx.Replacement, changedLive)
 	}
-	if tx.Replacements[0].LivePath != changedLive {
-		t.Fatalf("published replacement = %q, want changed file %q", tx.Replacements[0].LivePath, changedLive)
+}
+
+func TestBuildTransactionUsesStagedSourceHash(t *testing.T) {
+	root, publishDir := t.TempDir(), t.TempDir()
+	live := filepath.Join(root, "config.yaml")
+	staged := filepath.Join(publishDir, "config.yaml")
+	original := []byte("enabled: true\n")
+	candidateBytes := "enabled: false\n"
+	mustWrite(t, live, candidateBytes)
+	mustWrite(t, staged, candidateBytes)
+	plan := reconcile.Plan{Edits: []reconcile.FieldEdit{{File: "config.yaml"}}}
+	rt := RegisteredTarget{Policy: policy.Target{ID: "global", Global: true}, Resolved: target.Resolved{ID: "global", CanonicalRoot: root, Global: true}}
+	candidate := staging.Candidate{PublishDir: publishDir, SourceConfigHash: sha256.Sum256(original)}
+	tx, err := (&Coordinator{}).buildTransaction(state.State{Revision: 1}, state.State{Revision: 2}, rt, plan, candidate, sha256.Sum256(original))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx.Replacement == nil || tx.Replacement.OldHash != sha256.Sum256(original) {
+		t.Fatalf("replacement did not retain source hash: %+v", tx.Replacement)
 	}
 }
 
@@ -143,12 +160,15 @@ func newCoordinatorSpy(specs ...string) *coordinatorSpy {
 
 // withTargets registers synthetic targets as (id, outcome) pairs. A target whose
 // outcome is not "valid" fails validation and stays pending.
-func (s *coordinatorSpy) withTargets(idOutcome ...string) *coordinatorSpy {
+func (s *coordinatorSpy) withTargets(t *testing.T, idOutcome ...string) *coordinatorSpy {
+	t.Helper()
 	for i := 0; i+1 < len(idOutcome); i += 2 {
 		id, outcome := idOutcome[i], idOutcome[i+1]
-		t := policy.Target{ID: id, Global: id == "global"}
-		r := target.Resolved{ID: id, CanonicalRoot: "/" + id, Global: id == "global"}
-		s.targetList = append(s.targetList, RegisteredTarget{Policy: t, Resolved: r})
+		policyTarget := policy.Target{ID: id, Global: id == "global"}
+		root := t.TempDir()
+		mustWrite(t, filepath.Join(root, "config.yaml"), "providers: {}\n")
+		r := target.Resolved{ID: id, CanonicalRoot: root, Global: id == "global"}
+		s.targetList = append(s.targetList, RegisteredTarget{Policy: policyTarget, Resolved: r})
 		if outcome != validTargetKey {
 			s.invalidTargets[id] = true
 		}
@@ -200,6 +220,9 @@ func (s *coordinatorSpy) ReplaceAtomic(context.Context, policy.Desired) (policy.
 // --- StateStore ---
 // The observed state starts at revision 1 so an accepted event advances to 2.
 func (s *coordinatorSpy) LoadState() (state.State, error) {
+	if s.recovered.Providers != nil {
+		return s.recovered, nil
+	}
 	return state.State{Revision: 1, Providers: map[string]state.ProviderState{}, Targets: map[string]state.TargetState{}}, nil
 }
 func (s *coordinatorSpy) Save(st state.State) error {
@@ -223,7 +246,7 @@ func (s *coordinatorSpy) Build(_ policy.Desired, _ state.State, t policy.Target,
 }
 
 // --- Stager ---
-func (s *coordinatorSpy) Stage(_ context.Context, res target.Resolved, plan reconcile.Plan, _ *reconcile.Plan) (staging.Candidate, error) {
+func (s *coordinatorSpy) Stage(_ context.Context, res target.Resolved, plan reconcile.Plan) (staging.Candidate, error) {
 	id := res.ID
 	if id == "" {
 		id = plan.TargetID
@@ -232,7 +255,7 @@ func (s *coordinatorSpy) Stage(_ context.Context, res target.Resolved, plan reco
 	if root == "" {
 		root = "/tmp/synthetic-stage"
 	}
-	return staging.Candidate{Root: root, TargetID: id}, nil
+	return staging.Candidate{Root: root, TargetID: id, SourceConfigHash: sha256.Sum256([]byte("providers: {}\n"))}, nil
 }
 
 // --- Validator ---
@@ -284,7 +307,7 @@ func count(trace []string, needle string) int {
 // --- tests (binding, from the Task 12 blueprint) ----------------------------
 
 func TestDryRunIsNonMutating(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	out := spy.Coordinator.Reconcile(context.Background(), true, false, false)
 	if out.Error != nil || spy.StateSaves != 0 || spy.Publishes != 0 || spy.ValidationIntents == 0 {
 		t.Fatalf("out=%+v saves=%d publishes=%d intents=%d", out, spy.StateSaves, spy.Publishes, spy.ValidationIntents)
@@ -292,7 +315,7 @@ func TestDryRunIsNonMutating(t *testing.T) {
 }
 
 func TestPendingValidationCarriesAttemptTimestampAndDiagnostics(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	when := time.Date(2026, 7, 21, 12, 34, 56, 0, time.UTC)
 	spy.Coordinator.Clock = fixedClock{t: when}
 	spy.Coordinator.Validate = failingValidator{result: validate.Result{
@@ -317,7 +340,7 @@ func TestPendingValidationCarriesAttemptTimestampAndDiagnostics(t *testing.T) {
 }
 
 func TestDryRunKeepStagingCleansSuccessfulCandidate(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.stageRoot = t.TempDir()
 	out := spy.Coordinator.Reconcile(context.Background(), true, true, false)
 	if out.PendingCount() != 0 || out.Targets[0].StagingRoot != "" {
@@ -326,7 +349,7 @@ func TestDryRunKeepStagingCleansSuccessfulCandidate(t *testing.T) {
 }
 
 func TestDryRunKeepStagingRetainsFailedCandidate(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.stageRoot = t.TempDir()
 	spy.Coordinator.Validate = failingValidator{result: validate.Result{Error: &validate.CommandError{
 		Stage: validate.ConfigValidate, Summary: "config validate: invalid model",
@@ -342,7 +365,7 @@ func TestDryRunKeepStagingRetainsFailedCandidate(t *testing.T) {
 }
 
 func TestDryRunPendingValidationCarriesAttemptTimestamp(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	when := time.Date(2026, 7, 21, 13, 0, 0, 0, time.UTC)
 	spy.Coordinator.Clock = fixedClock{t: when}
 	spy.Coordinator.Validate = failingValidator{result: validate.Result{Error: &validate.CommandError{
@@ -411,7 +434,7 @@ func TestSetAndClearUseSingleLockedTransactionCycle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+			spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 			out := tc.call(&spy.Coordinator)
 			if tc.name == "clear-all" {
 				if !out.Accepted || !out.HandledWithoutRevision || spy.StateSaves != 0 || spy.Publishes != 0 {
@@ -419,11 +442,11 @@ func TestSetAndClearUseSingleLockedTransactionCycle(t *testing.T) {
 				}
 				return
 			}
-			want := []string{"lock", "load-state", "recover", "load-policy", "load-state", tc.transition, "reconcile", "publish-targets", "save-state", "unlock"}
+			want := []string{"lock", "load-state", "load-policy", "load-state", tc.transition, "reconcile", "publish-targets", "save-state", "unlock"}
 			if !reflect.DeepEqual(spy.Trace, want) {
 				t.Fatalf("trace=%v want=%v", spy.Trace, want)
 			}
-			if !out.Accepted || count(spy.Trace, "lock") != 1 || count(spy.Trace, "recover") != 1 || count(spy.Trace, "save-state") != 1 {
+			if !out.Accepted || count(spy.Trace, "lock") != 1 || count(spy.Trace, "recover") != 0 || count(spy.Trace, "save-state") != 1 {
 				t.Fatalf("out=%+v trace=%v", out, spy.Trace)
 			}
 		})
@@ -442,7 +465,7 @@ func TestManualProviderCommandsUseSingleLockedTransactionCycle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+			spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 			out := tc.call(&spy.Coordinator)
 			if tc.name == "enable" || tc.name == "reset" {
 				if !out.Accepted || !out.HandledWithoutRevision || spy.StateSaves != 0 || spy.Publishes != 0 {
@@ -450,7 +473,7 @@ func TestManualProviderCommandsUseSingleLockedTransactionCycle(t *testing.T) {
 				}
 				return
 			}
-			want := []string{"lock", "load-state", "recover", "load-policy", "load-state", tc.transition, "reconcile", "publish-targets", "save-state", "unlock"}
+			want := []string{"lock", "load-state", "load-policy", "load-state", tc.transition, "reconcile", "publish-targets", "save-state", "unlock"}
 			if !reflect.DeepEqual(spy.Trace, want) {
 				t.Fatalf("trace=%v want=%v", spy.Trace, want)
 			}
@@ -462,7 +485,7 @@ func TestManualProviderCommandsUseSingleLockedTransactionCycle(t *testing.T) {
 }
 
 func TestRoutingMappingControlsMappingID(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.desired = policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
 		"codex-pool": {
 			Models: map[string]policy.ModelBaseline{"codex/gpt": {Enabled: true}},
@@ -480,7 +503,7 @@ func TestRoutingMappingControlsMappingID(t *testing.T) {
 
 func TestRoutingEnablePreservesAutomaticExclusion(t *testing.T) {
 	observedAt := time.Date(2026, 8, 3, 10, 0, 0, 0, time.UTC)
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.desired = policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
 		"codex-pool": {Models: map[string]policy.ModelBaseline{"codex/gpt": {Enabled: true}}},
 	}}
@@ -503,7 +526,7 @@ func TestRoutingEnablePreservesAutomaticExclusion(t *testing.T) {
 
 func TestRoutingResetPreservesAutomaticState(t *testing.T) {
 	observedAt := time.Date(2026, 8, 3, 10, 0, 0, 0, time.UTC)
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.recovered = state.State{Revision: 4, Providers: map[string]state.ProviderState{
 		"codex-primary": {Quota: state.QuotaExhausted, Availability: state.Unavailable, ManualDisabled: true, QuotaAt: observedAt, AvailabilityAt: observedAt, QuotaArrival: 3, AvailabilityArrival: 4},
 		"zai":           {Quota: state.QuotaLow, Availability: state.Available, ManualDisabled: true, QuotaAt: observedAt, QuotaArrival: 5},
@@ -526,7 +549,7 @@ func TestRoutingResetPreservesAutomaticState(t *testing.T) {
 func TestRoutingControlRejectsNonMappingIDs(t *testing.T) {
 	for _, identity := range []string{"codex-primary", "polytoken-codex", "codex/gpt"} {
 		t.Run(identity, func(t *testing.T) {
-			spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+			spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 			spy.desired = policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
 				"codex-pool": {
 					Models: map[string]policy.ModelBaseline{"codex/gpt": {Enabled: true}},
@@ -547,7 +570,7 @@ func TestRoutingControlRejectsNonMappingIDs(t *testing.T) {
 }
 
 func TestManualProviderCommandsRejectUnknownProviderWithoutMutation(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	out := spy.Coordinator.Disable(context.Background(), "unknown")
 	if out.Accepted || out.Error == nil || spy.StateSaves != 0 || spy.Publishes != 0 || count(spy.Trace, "reconcile") != 0 {
 		t.Fatalf("out=%+v trace=%v saves=%d publishes=%d", out, spy.Trace, spy.StateSaves, spy.Publishes)
@@ -555,7 +578,7 @@ func TestManualProviderCommandsRejectUnknownProviderWithoutMutation(t *testing.T
 }
 
 func TestManualDisablePersistsWhenTargetApplicationIsPending(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", "invalid")
+	spy := newCoordinatorSpy().withTargets(t, "global", "invalid")
 	out := spy.Coordinator.Disable(context.Background(), "codex-mapping")
 	if !out.Accepted || out.PendingCount() != 1 || spy.StateSaves != 1 {
 		t.Fatalf("out=%+v saves=%d", out, spy.StateSaves)
@@ -598,7 +621,7 @@ func TestAllMutatorsUseSingleTransactSeam(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+			spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 			// init needs no source reader for the accepted path here because
 			// the spy's desired does not pre-exist and Sources is nil; it still
 			// must acquire and release exactly one lock before any early return.
@@ -609,15 +632,11 @@ func TestAllMutatorsUseSingleTransactSeam(t *testing.T) {
 			if got := count(spy.Trace, "unlock"); got != 1 {
 				t.Fatalf("%s: unlock count=%d want 1 (trace=%v)", tc.name, got, spy.Trace)
 			}
-			if got := count(spy.Trace, "recover"); got != 1 {
-				t.Fatalf("%s: recover count=%d want 1 (trace=%v)", tc.name, got, spy.Trace)
-			}
 		})
 	}
 }
 
-// TestInitForceMatrixWithRecoverableJournal proves init classifies desired.yaml
-// under the lock before touching state or recovering a real interrupted publish.
+// TestInitForceMatrixWithRecoverableJournal checks init classification and leaves old journal files untouched.
 func TestInitForceMatrixWithRecoverableJournal(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -642,7 +661,7 @@ func TestInitForceMatrixWithRecoverableJournal(t *testing.T) {
 				t.Fatalf("out=%+v want accepted=%v", out, tc.accepted)
 			}
 			if tc.accepted {
-				if out.Error != nil || fx.publisher.recovers != 1 || fx.state.loads != 1 {
+				if out.Error != nil || fx.publisher.recovers != 0 || fx.state.loads != 1 {
 					t.Fatalf("out=%+v recovers=%d loads=%d", out, fx.publisher.recovers, fx.state.loads)
 				}
 			} else {
@@ -653,6 +672,10 @@ func TestInitForceMatrixWithRecoverableJournal(t *testing.T) {
 				if !reflect.DeepEqual(after, before) {
 					t.Fatalf("rejected init mutated durable bytes:\nbefore=%q\nafter =%q", before, after)
 				}
+			}
+			journalPath := fx.paths[len(fx.paths)-1]
+			if got, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(got, before[journalPath]) {
+				t.Fatalf("old journal changed: %q, %v", got, err)
 			}
 			_, statErr := os.Stat(fx.desiredPath)
 			if (statErr == nil) != tc.wantExists {
@@ -728,11 +751,6 @@ type countingPublisher struct {
 	recovers int
 }
 
-func (p *countingPublisher) Recover(ctx context.Context, prior state.State) (state.State, error) {
-	p.recovers++
-	return p.PublisherAdapter.Recover(ctx, prior)
-}
-
 type recoverableInitFixture struct {
 	coord       *Coordinator
 	state       *countingStateStore
@@ -748,7 +766,6 @@ func newRecoverableInitFixture(t *testing.T, desired []byte, loadErr error) reco
 	statePath := filepath.Join(root, "state.json")
 	liveDir := filepath.Join(root, "live")
 	livePath := filepath.Join(liveDir, "managed.md")
-	tempPath := filepath.Join(liveDir, ".candidate-managed.md")
 	journalPath := filepath.Join(root, "journal", "apply.json")
 	if desired != nil {
 		if err := os.WriteFile(desiredPath, desired, 0o600); err != nil {
@@ -759,42 +776,16 @@ func newRecoverableInitFixture(t *testing.T, desired []byte, loadErr error) reco
 		t.Fatal(err)
 	}
 	oldLive := []byte("exact old live bytes\n")
-	newLive := []byte("interrupted candidate bytes\n")
 	if err := os.WriteFile(livePath, oldLive, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(tempPath, newLive, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, journalPath, "old journal remains untouched\n")
 	store := state.Store{Path: statePath}
 	prior := state.State{Schema: 1, Revision: 7, Providers: map[string]state.ProviderState{}, Targets: map[string]state.TargetState{}}
 	if err := store.Save(prior); err != nil {
 		t.Fatal(err)
 	}
-	next := prior
-	next.Revision = 8
-	pub := publish.Publisher{
-		State: store, FS: publish.OSFS{}, JournalPath: journalPath,
-		Backups:     publish.BackupStore{Root: filepath.Join(root, "backups"), Limit: 3},
-		ManagedRoot: liveDir,
-		Fault: func(step string) error {
-			if step == "rename" {
-				return errors.New("seed interrupted publish")
-			}
-			return nil
-		},
-	}
-	_, err := pub.ApplyUnderLock(context.Background(), publish.Transaction{
-		Prior: prior, Next: next, TargetID: "global", ManagedRoot: liveDir,
-		Replacements: []publish.Replacement{{
-			LivePath: livePath, TempPath: tempPath,
-			OldHash: sha256.Sum256(oldLive), NewHash: sha256.Sum256(newLive), Mode: 0o600,
-		}},
-	})
-	if err == nil {
-		t.Fatal("seed publish unexpectedly completed")
-	}
-	pub.Fault = nil
+	pub := publish.Publisher{State: store, ManagedRoot: liveDir}
 
 	spy := newCoordinatorSpy()
 	loader := initPolicyLoader{FilePolicyLoader: FilePolicyLoader{Path: desiredPath}, err: loadErr}

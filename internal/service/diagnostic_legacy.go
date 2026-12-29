@@ -10,12 +10,15 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/state"
 )
 
-func projectLegacyTargets(observed state.State) ([]TargetStatus, int, bool) {
+func projectLegacyTargets(observed state.State, globalID string) ([]TargetStatus, int, bool) {
 	ids := sortedTargetIDs(observed.Targets)
 	targets := make([]TargetStatus, 0, len(ids))
 	pending := 0
 	drift := false
 	for _, id := range ids {
+		if !state.ActiveTarget(id, globalID) {
+			continue
+		}
 		ts := observed.Targets[id]
 		targets = append(targets, TargetStatus{
 			TargetID: id, AttemptedRevision: ts.AttemptedRevision,

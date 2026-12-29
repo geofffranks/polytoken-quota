@@ -25,8 +25,7 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/testutil"
 )
 
-// emptyChainDesired is a policy whose single definition chain has two entries,
-// both owned by providers that are disabled in the observed state.
+// emptyChainDesired has a global tier chain whose providers are disabled.
 func emptyChainDesired() (policy.Desired, state.State, policy.Target) {
 	d := policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
 		"codex": {
@@ -37,12 +36,10 @@ func emptyChainDesired() (policy.Desired, state.State, policy.Target) {
 		},
 	}}
 	target := policy.Target{
-		ID:   "global",
-		Root: "/r",
-		Definitions: []policy.Definition{{
-			Path:  "agent.md",
-			Chain: policy.Chain{"codex/gpt", "zai/glm"},
-		}},
+		ID:     "global",
+		Root:   "/r",
+		Global: true,
+		Full:   policy.Chain{"codex/gpt", "zai/glm"},
 	}
 	observed := state.State{Revision: 1, Providers: map[string]state.ProviderState{
 		"codex": {Quota: state.QuotaExhausted, Availability: state.Available, QuotaAt: epoch, QuotaArrival: 1},
@@ -68,7 +65,7 @@ func TestEmptyChainFailureProducesNoEdits(t *testing.T) {
 	if len(plan.Edits) != 0 {
 		t.Fatalf("empty-chain failure emitted edits: %+v", plan.Edits)
 	}
-	if empty.TargetID != "global" || empty.File != "agent.md" {
+	if empty.TargetID != "global" || empty.File != "config.yaml" {
 		t.Fatalf("EmptyChainError identity = %+v", empty)
 	}
 }
@@ -104,7 +101,7 @@ func TestEmptyChainFailurePreservesByteIdenticalLKG(t *testing.T) {
 		TempRoot: t.TempDir(),
 		AuthMode: staging.AuthInert,
 		Sources:  staging.FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, zeroPlan, nil)
+	}.Build(context.Background(), res, zeroPlan)
 	if err != nil {
 		t.Fatalf("stage zero-edit plan: %v", err)
 	}

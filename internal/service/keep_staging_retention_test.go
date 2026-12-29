@@ -64,8 +64,6 @@ func newHarnessWithRunner(t *testing.T, runner validate.CommandRunner) *Coordina
 
 	statePath := filepath.Join(root, "state.json")
 	lockPath := filepath.Join(root, "lock", "apply.lock")
-	journalPath := filepath.Join(root, "journal", "apply.json")
-	backupRoot := filepath.Join(root, "backups")
 	stageTmp := filepath.Join(root, "stage")
 
 	when := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
@@ -90,10 +88,7 @@ func newHarnessWithRunner(t *testing.T, runner validate.CommandRunner) *Coordina
 			ID:     "global",
 			Root:   sourceDir,
 			Global: true,
-			Definitions: []policy.Definition{{
-				Path:  filepath.Join("subagents", "agent.md"),
-				Chain: policy.Chain{"codex/gpt", "zai/glm"},
-			}},
+			Full:   policy.Chain{"codex/gpt", "zai/glm"},
 		},
 	}
 
@@ -113,10 +108,7 @@ func newHarnessWithRunner(t *testing.T, runner validate.CommandRunner) *Coordina
 		Publish: PublisherAdapter{Publisher: publish.Publisher{
 			Locker:      publish.NewFileLock(lockPath),
 			State:       store,
-			JournalPath: journalPath,
-			Backups:     publish.BackupStore{Root: backupRoot, Limit: 3},
 			ManagedRoot: sourceDir,
-			Clock:       func() time.Time { return when },
 		}},
 		Clock: fixedClock{t: when},
 	}

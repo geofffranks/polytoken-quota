@@ -22,14 +22,11 @@ func TestInitForcedImportPropertyHistory(t *testing.T) {
 			old := []byte(fmt.Sprintf("version: 1\nproviders:\n  prior-%02d:\n    models: [prior/model]\n", caseIndex))
 			coord, desiredPath, writer := newImportPropertyCoordinator(t, old, sources)
 			var injected error
-			switch caseIndex % 3 {
+			switch caseIndex % 2 {
 			case 0:
 				injected = errors.New("synthetic global source failure")
 				sources.globalErr = injected
 			case 1:
-				injected = errors.New("synthetic registered projects failure")
-				sources.projectsErr = injected
-			case 2:
 				sources.global.Config.Providers = append(sources.global.Config.Providers, policy.SourceMapping{ID: providerID, Models: map[string]policy.ModelBaseline{model: {Enabled: true}}})
 			}
 			before, err := os.ReadFile(desiredPath)

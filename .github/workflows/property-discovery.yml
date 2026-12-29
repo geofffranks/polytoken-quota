@@ -24,11 +24,6 @@ jobs:
     permissions:
       contents: read
     env:
-      PUBLISH_HISTORY_MODE: full
-      PUBLISH_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
-      PUBLISH_MULTI_SEED: ${{ inputs.replay_seed || github.run_id }}
-      PUBLISH_HISTORY_CASES: '80'
-      PUBLISH_MULTI_CASES: '48'
       NOTICE_HISTORY_MODE: full
       NOTICE_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
       NOTICE_AUTHORITY_CASES: '48'
@@ -49,18 +44,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/property-artifacts"
-          printf 'suite=filesystem\nevent=%s\nplatform=linux/%s\nsha=%s\ngo=%s\npublish_seed=%s\npublish_cases=%s\nmulti_seed=%s\nmulti_cases=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$PUBLISH_HISTORY_SEED" "$PUBLISH_HISTORY_CASES" "$PUBLISH_MULTI_SEED" "$PUBLISH_MULTI_CASES" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
-          { printf 'command='; printf '%q ' env PUBLISH_HISTORY_MODE=full "PUBLISH_HISTORY_SEED=$PUBLISH_HISTORY_SEED" "PUBLISH_HISTORY_CASES=$PUBLISH_HISTORY_CASES" "PUBLISH_MULTI_SEED=$PUBLISH_MULTI_SEED" "PUBLISH_MULTI_CASES=$PUBLISH_MULTI_CASES" NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/publish ./internal/notice ./internal/service -run 'Generated|History|ReloadAuthority|ReaderAtRename' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
+          printf 'suite=filesystem\nevent=%s\nplatform=linux/%s\nsha=%s\ngo=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
+          { printf 'command='; printf '%q ' env NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
       - name: Run filesystem discovery histories
         id: histories
-        run: go test ./internal/publish ./internal/notice ./internal/service -run 'Generated|History|ReloadAuthority|ReaderAtRename' -count=1 -timeout=15m
+        run: go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
       - name: Capture allowlisted failure inputs
         if: failure()
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/property-artifacts/failures"
-          for d in internal/publish/testdata/rapid internal/notice/testdata/rapid internal/service/testdata/rapid; do
+          for d in internal/notice/testdata/rapid; do
             if [[ -d "$d" ]]; then while IFS= read -r -d '' f; do rel=${f#*/testdata/rapid/}; area=$(basename "$(dirname "$(dirname "$f")")"); mkdir -p "$RUNNER_TEMP/property-artifacts/failures/$area"; cp -- "$f" "$RUNNER_TEMP/property-artifacts/failures/$area/$rel"; done < <(find "$d" -type f -name '*.fail' -print0); fi
           done
       - name: Capture safe outcome
@@ -80,7 +75,7 @@ jobs:
         env:
           OUTCOME: "${{ steps.histories.outcome }}"
         run: >-
-          printf 'Filesystem histories: %s; Linux/%s; SHA=%s; publish seed/budget=%s/%s; multi seed/budget=%s/%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$PUBLISH_HISTORY_SEED" "$PUBLISH_HISTORY_CASES" "$PUBLISH_MULTI_SEED" "$PUBLISH_MULTI_CASES" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Filesystem histories: %s; Linux/%s; SHA=%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
 
   filesystem-macos:
     runs-on: macos-latest
@@ -88,11 +83,6 @@ jobs:
     permissions:
       contents: read
     env:
-      PUBLISH_HISTORY_MODE: full
-      PUBLISH_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
-      PUBLISH_MULTI_SEED: ${{ inputs.replay_seed || github.run_id }}
-      PUBLISH_HISTORY_CASES: '80'
-      PUBLISH_MULTI_CASES: '48'
       NOTICE_HISTORY_MODE: full
       NOTICE_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
       NOTICE_AUTHORITY_CASES: '48'
@@ -113,18 +103,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/property-artifacts"
-          printf 'suite=filesystem\nevent=%s\nplatform=macos/%s\nsha=%s\ngo=%s\npublish_seed=%s\npublish_cases=%s\nmulti_seed=%s\nmulti_cases=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$PUBLISH_HISTORY_SEED" "$PUBLISH_HISTORY_CASES" "$PUBLISH_MULTI_SEED" "$PUBLISH_MULTI_CASES" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
-          { printf 'command='; printf '%q ' env PUBLISH_HISTORY_MODE=full "PUBLISH_HISTORY_SEED=$PUBLISH_HISTORY_SEED" "PUBLISH_HISTORY_CASES=$PUBLISH_HISTORY_CASES" "PUBLISH_MULTI_SEED=$PUBLISH_MULTI_SEED" "PUBLISH_MULTI_CASES=$PUBLISH_MULTI_CASES" NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/publish ./internal/notice ./internal/service -run 'Generated|History|ReloadAuthority|ReaderAtRename' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
+          printf 'suite=filesystem\nevent=%s\nplatform=macos/%s\nsha=%s\ngo=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
+          { printf 'command='; printf '%q ' env NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
       - name: Run filesystem discovery histories
         id: histories
-        run: go test ./internal/publish ./internal/notice ./internal/service -run 'Generated|History|ReloadAuthority|ReaderAtRename' -count=1 -timeout=15m
+        run: go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
       - name: Capture allowlisted failure inputs
         if: failure()
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/property-artifacts/failures"
-          for d in internal/publish/testdata/rapid internal/notice/testdata/rapid internal/service/testdata/rapid; do
+          for d in internal/notice/testdata/rapid; do
             if [[ -d "$d" ]]; then while IFS= read -r -d '' f; do rel=${f#*/testdata/rapid/}; area=$(basename "$(dirname "$(dirname "$f")")"); mkdir -p "$RUNNER_TEMP/property-artifacts/failures/$area"; cp -- "$f" "$RUNNER_TEMP/property-artifacts/failures/$area/$rel"; done < <(find "$d" -type f -name '*.fail' -print0); fi
           done
       - name: Capture safe outcome
@@ -144,7 +134,7 @@ jobs:
         env:
           OUTCOME: "${{ steps.histories.outcome }}"
         run: >-
-          printf 'Filesystem histories: %s; macOS/%s; SHA=%s; publish seed/budget=%s/%s; multi seed/budget=%s/%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$PUBLISH_HISTORY_SEED" "$PUBLISH_HISTORY_CASES" "$PUBLISH_MULTI_SEED" "$PUBLISH_MULTI_CASES" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Filesystem histories: %s; macOS/%s; SHA=%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
 
   linux-rapid:
     runs-on: ubuntu-latest

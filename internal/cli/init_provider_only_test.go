@@ -55,9 +55,6 @@ func sampleMigrationPreview() *service.MigrationPreview {
 			{TargetID: "global", File: "config.yaml", Field: "defaults.full", Detail: "1 chain entr(ies) stay as configured"},
 			{TargetID: "global", File: "config.yaml", Field: "models", Detail: "provider \"codex\": 3 enumerated model baseline(s) stay as configured"},
 		},
-		BackupsPath:      "/home/user/.polytoken-quota/backups",
-		BackupsPresent:   true,
-		JournalPath:      "/home/user/.polytoken-quota/journal/apply.json",
 		PolicyBackupPath: "/home/user/.polytoken-quota/desired.yaml.before-provider-only",
 		Rollback: []string{
 			"previously quota-authored defaults, definition chains, and model enabled flags stay in your Polytoken configuration as operator-owned edits",
@@ -102,8 +99,6 @@ func TestInitProviderOnlyMigrationSurfacesPreview(t *testing.T) {
 		"legacy quota-authored edits that persist as operator-owned:",
 		"defaults.full",
 		"models",
-		"backups",
-		"apply journal",
 		"before-provider-only",
 		"rollback guidance:",
 		"operator-owned",

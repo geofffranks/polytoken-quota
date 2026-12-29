@@ -18,7 +18,7 @@ import (
 // routingFixture builds a Desired whose mappings are keyed by the provider prefix
 // of each entry's base model, each carrying the given balance group (empty =
 // default) in its optional QuotaConfig. It returns routing enabled/disabled per
-// the flag plus a single-target definition chain of entries. Every provider is
+// the flag plus a global full chain of entries. Every provider is
 // observed as normal (healthy).
 func routingFixture(enabled bool, entries []string, groups map[string]string) (policy.Desired, state.State, policy.Target) {
 	d := policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{}}
@@ -46,7 +46,7 @@ func routingFixture(enabled bool, entries []string, groups map[string]string) (p
 		d.Routing = policy.RoutingConfig{Enabled: true}
 	}
 	chain := append(policy.Chain(nil), entries...)
-	target := policy.Target{ID: "t", Root: "/r", Definitions: []policy.Definition{{Path: "agent.md", Chain: chain}}}
+	target := policy.Target{ID: "t", Root: "/r", Global: true, Full: chain}
 	return d, state.State{Revision: 7}, target
 }
 
@@ -61,7 +61,7 @@ func TestRoutingOverlayNeverAddsDesiredChainOnlyCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, ranks, p)
 	allowed := map[string]bool{"a/x": true, "b/x": true, "c/x": true}
 	if len(got) != len(allowed) {
 		t.Fatalf("overlay changed survivor count: got=%v", got)
@@ -92,7 +92,7 @@ func TestRoutingOverlayProviderGrouping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, ranks, p)
 	// g1 reordered: b(rank1) before a(rank5). g2 untouched, relative order and
 	// position vs g1 preserved (stable sort only reorders within-group pairs).
 	want := []string{"b/x", "a/x", "c/x", "d/x"}
@@ -112,7 +112,7 @@ func TestRoutingOverlaySameMappingPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, ranks, p)
 	// b(0) ranks better than a(1), so b sorts first; the two a-entries keep their
 	// relative order (x before y).
 	want := []string{"b/x", "a/x", "a/y"}
@@ -132,7 +132,7 @@ func TestRoutingOverlayQuotaExemptFixedSlotAndExplicitDisable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := chainEdit(t, plan, "agent.md"), []string{"b/x", "local/x", "c/x", "a/x"}; !slices.Equal(got, want) {
+	if got, want := chainOrder(t, d, s, target, ranks, plan), []string{"b/x", "local/x", "c/x", "a/x"}; !slices.Equal(got, want) {
 		t.Fatalf("quota-exempt fixed slot changed: got=%v want=%v", got, want)
 	}
 
@@ -147,7 +147,7 @@ func TestRoutingOverlayQuotaExemptFixedSlotAndExplicitDisable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := chainEdit(t, plan, "agent.md")
+			got := chainOrder(t, d, disabled, target, ranks, plan)
 			if slices.Contains(got, "local/x") {
 				t.Fatalf("routing resurrected explicitly disabled quota-exempt model: %v", got)
 			}
@@ -163,7 +163,7 @@ func TestRoutingOverlayMissingRankPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, ranks, p)
 	// b(0) and a(1) reorder ahead of c; c is unranked so it stays after both in
 	// its original relative position (it was last originally, stays last).
 	want := []string{"b/x", "a/x", "c/x"}
@@ -184,7 +184,7 @@ func TestRoutingOverlayEventDisablePrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, ranks, p)
 	// b must not appear; remaining a(2),c(1) reorder by rank: c first.
 	want := []string{"c/x", "a/x"}
 	if !slices.Equal(got, want) {
@@ -208,7 +208,7 @@ func TestRoutingOverlayDisabledByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := chainEdit(t, baseline, "agent.md")
+	want := chainOrder(t, d, s, target, nil, baseline)
 	if !slices.Equal(want, []string{"a/x", "b/x", "c/x"}) {
 		t.Fatalf("baseline (routing disabled) unexpected order=%v", want)
 	}
@@ -248,7 +248,7 @@ func TestRoutingOverlaySharedRankPreservesEachChainOrder(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			d, s, target := routingFixture(true, entries, map[string]string{"codex": "g1", "neuralwatt": "g1"})
-			got, err := EffectiveOrder(d, s, target.Definitions[0].Chain, ranks)
+			got, err := EffectiveOrder(d, s, target.Full, ranks)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +266,7 @@ func TestEffectiveOrderRouting(t *testing.T) {
 	entries := []string{"a/x", "b/x", "c/x"}
 	t.Run("disabled equals survivor order", func(t *testing.T) {
 		d, s, target := routingFixture(false, entries, map[string]string{"a": "g1", "b": "g1", "c": "g1"})
-		got, err := EffectiveOrder(d, s, target.Definitions[0].Chain, RankLookup{"a": 2, "b": 0, "c": 1})
+		got, err := EffectiveOrder(d, s, target.Full, RankLookup{"a": 2, "b": 0, "c": 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,7 +277,7 @@ func TestEffectiveOrderRouting(t *testing.T) {
 	})
 	t.Run("enabled applies overlay", func(t *testing.T) {
 		d, s, target := routingFixture(true, entries, map[string]string{"a": "g1", "b": "g1", "c": "g1"})
-		got, err := EffectiveOrder(d, s, target.Definitions[0].Chain, RankLookup{"a": 2, "b": 0, "c": 1})
+		got, err := EffectiveOrder(d, s, target.Full, RankLookup{"a": 2, "b": 0, "c": 1})
 		if err != nil {
 			t.Fatal(err)
 		}

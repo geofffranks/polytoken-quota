@@ -30,9 +30,6 @@ func fixtureDesired() policy.Desired {
 			ID:     "global",
 			Global: true,
 			Full:   policy.Chain{"codex/gpt-5.6-luna"},
-			Definitions: []policy.Definition{
-				{Path: "subagents/work-api.md", Chain: policy.Chain{"zai/glm-4.6"}},
-			},
 		},
 		Routing: policy.RoutingConfig{Enabled: true},
 	}
@@ -40,7 +37,7 @@ func fixtureDesired() policy.Desired {
 
 // TestBuildNoticeInputProjectsAppliedRevision: the pure projection carries the
 // committed revision, routing flag, known models, effective chains (global
-// chains plus a definition target), changed fields per file, and the standing
+// chains), changed fields per file, and the standing
 // disabled-model set (derived from observed provider modes, not this
 // revision's edits).
 func TestBuildNoticeInputProjectsAppliedRevision(t *testing.T) {
@@ -62,7 +59,6 @@ func TestBuildNoticeInputProjectsAppliedRevision(t *testing.T) {
 			ChangedEdits: []reconcile.FieldEdit{
 				{File: "config.yaml", Path: []string{"models", "zai/glm-4.6", "enabled"}, Enabled: boolPtr(false)},
 				{File: "config.yaml", Path: []string{"defaults", "full"}, Scalar: strPtr("codex/gpt-5.6-luna")},
-				{File: "subagents/work-api.md", Path: []string{"polytoken", "fallback_models"}, Sequence: []string{"codex/gpt-5.6-sol"}},
 			},
 		},
 	}}
@@ -82,14 +78,11 @@ func TestBuildNoticeInputProjectsAppliedRevision(t *testing.T) {
 		t.Fatalf("disabled_models = %v, want the standing set [minime/off-model]", in.DisabledModels)
 	}
 
-	// Expect exactly one global target + one definition target.
-	var globalTarget, defTarget *notice.Target
+	var globalTarget *notice.Target
 	for i := range in.Targets {
 		switch in.Targets[i].Kind {
 		case "global":
 			globalTarget = &in.Targets[i]
-		case "definition":
-			defTarget = &in.Targets[i]
 		}
 	}
 	if globalTarget == nil {
@@ -103,12 +96,6 @@ func TestBuildNoticeInputProjectsAppliedRevision(t *testing.T) {
 	}
 	if len(globalTarget.ChangedFields) != 2 {
 		t.Fatalf("global changed_fields = %v, want 2", globalTarget.ChangedFields)
-	}
-	if defTarget == nil {
-		t.Fatalf("no definition target in %+v", in.Targets)
-	}
-	if defTarget.File != "subagents/work-api.md" || len(defTarget.Chain) != 1 || defTarget.Chain[0] != "zai/glm-4.6" {
-		t.Fatalf("definition target = %+v, want file subagents/work-api.md chain [zai/glm-4.6]", defTarget)
 	}
 }
 

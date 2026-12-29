@@ -1,13 +1,6 @@
 package service
 
-// Detection tests for the legacy modelgroups guard. The coordinator scans the
-// resolved targets' live layer configs — the global root's config.yaml and every
-// registered project root's config.yaml — because the staged merge composes
-// those layers, so a modelgroups key on either layer makes every legacy
-// tier-default write an invalid candidate. A layer whose config.yaml is absent
-// or unreadable contributes no detection: staging and validation reject such
-// layers downstream exactly as before, so detection never widens its own
-// failure surface.
+// Detection tests for the legacy modelgroups guard on the global config.
 
 import (
 	"os"
@@ -32,7 +25,7 @@ func guardTargets(globalRoot, projectRoot string) []RegisteredTarget {
 	return targets
 }
 
-func TestDetectModelGroupsScansEveryRegisteredLayer(t *testing.T) {
+func TestDetectModelGroupsUsesGlobalConfig(t *testing.T) {
 	root := t.TempDir()
 	globalDir := filepath.Join(root, "global")
 	projDir := filepath.Join(root, "proj")
@@ -53,7 +46,7 @@ func TestDetectModelGroupsScansEveryRegisteredLayer(t *testing.T) {
 		want        bool
 	}{
 		{name: "global layer only", globalWith: true, want: true},
-		{name: "project layer only", projectWith: true, want: true},
+		{name: "project layer only", projectWith: true, want: false},
 		{name: "no layer", want: false},
 		{name: "both layers", globalWith: true, projectWith: true, want: true},
 	}

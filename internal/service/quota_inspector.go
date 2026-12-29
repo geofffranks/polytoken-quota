@@ -4,12 +4,10 @@ package service
 // sanitized doctor.QuotaProbe values from the preloaded observed state, the
 // desired policy (for freshness TTL and adapter name), and the evidence gate
 // (for adapter support), then delegates to the pure doctor.QuotaFindings.
-// It also checks the write-ahead journal to detect an interrupted quota-check
-// reconcile. It is read-only: it never mutates state, policy, or files, and it
-// never loads state or policy.
+// It is read-only: it never mutates state, policy, or files, and it never loads
+// state or policy.
 
 import (
-	"os"
 	"sort"
 	"time"
 
@@ -24,18 +22,17 @@ import (
 // for the doctor. It is pure data: the caller (Coordinator.Doctor) assembles it
 // from the shared DiagnosticSnapshot so no duplicate loads occur.
 type doctorQuotaInputs struct {
-	observed    state.State
-	desired     policy.Desired
-	now         time.Time
-	evidence    *quota.EvidenceRegistry
-	journalPath string
+	observed state.State
+	desired  policy.Desired
+	now      time.Time
+	evidence *quota.EvidenceRegistry
 }
 
 // buildDoctorQuotaProbes builds probes from the preloaded observed state +
 // desired policy + evidence gate. It mirrors the prior quotaDoctorInspector
 // aggregation logic (mapping IDs, freshness TTL, adapter support) without
 // re-loading state or policy.
-func buildDoctorQuotaProbes(in doctorQuotaInputs) ([]doctor.QuotaProbe, bool) {
+func buildDoctorQuotaProbes(in doctorQuotaInputs) []doctor.QuotaProbe {
 	// Build freshness TTL, adapter, and quota-gate lookups from policy, keyed
 	// by mapping ID. QuotaPoller observations are keyed by mapping ID.
 	type qcfg struct {
@@ -80,13 +77,7 @@ func buildDoctorQuotaProbes(in doctorQuotaInputs) ([]doctor.QuotaProbe, bool) {
 		})
 	}
 
-	reconcilePending := false
-	if in.journalPath != "" {
-		if _, err := os.Stat(in.journalPath); err == nil {
-			reconcilePending = true
-		}
-	}
-	return probes, reconcilePending
+	return probes
 }
 
 // adapterSupport checks the evidence gate for a named adapter using the same

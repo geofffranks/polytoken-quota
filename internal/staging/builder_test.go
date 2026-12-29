@@ -92,9 +92,9 @@ func layeredFixture(t *testing.T) liveFixture {
 	testutil.WriteFile(t, filepath.Join(projectDir, "subagents", "project.md"), projectDefMD)
 
 	res := target.Resolved{
-		ID:            "proj-test",
-		CanonicalRoot: projectDir,
-		Global:        false,
+		ID:            "global",
+		CanonicalRoot: globalDir,
+		Global:        true,
 	}
 	// A realistic plan: re-enable codex/gpt (edit), set a scalar default, and
 	// rewrite the project definition model + fallback list. These edits land
@@ -103,8 +103,6 @@ func layeredFixture(t *testing.T) liveFixture {
 		TargetID: "proj-test",
 		Edits: []reconcile.FieldEdit{
 			{File: "config.yaml", Path: []string{"models", "codex/gpt", "enabled"}, Enabled: boolPtr(true)},
-			{File: "subagents/project.md", Path: []string{"polytoken", "model"}, Scalar: strPtr("codex/gpt")},
-			{File: "subagents/project.md", Path: []string{"polytoken", "fallback_models"}, Sequence: []string{"zai/glm"}},
 		},
 	}
 	return liveFixture{
@@ -195,7 +193,7 @@ func TestBuildSkipsSymlinkedLayerFiles(t *testing.T) {
 	if err := os.Symlink(secretPath, filepath.Join(globalDir, "subagents", "notes.md")); err != nil {
 		t.Fatal(err)
 	}
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +232,7 @@ func TestBuildRejectsSymlinkedConfig(t *testing.T) {
 	if err := os.Symlink(moved, real); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil); err == nil {
+	if _, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan); err == nil {
 		t.Fatal("build accepted a symlinked config.yaml")
 	}
 }
@@ -246,7 +244,7 @@ func TestBuildClearsStaleStagingRoot(t *testing.T) {
 	b := builderWith(t, live, AuthInert)
 	stale := stageRoot(b.TempRoot, live.Target.ID)
 	testutil.WriteFile(t, filepath.Join(stale, "config", "leftover.md"), "stale-bytes")
-	c, err := b.Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := b.Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,76 +254,20 @@ func TestBuildClearsStaleStagingRoot(t *testing.T) {
 	}
 }
 
-func TestBuildConcatenatesLayeredModelgroupsWithoutPublishingMerge(t *testing.T) {
-	root := t.TempDir()
-	globalDir := filepath.Join(root, "global")
-	projectDir := filepath.Join(root, "project", ".polytoken")
-	testutil.WriteFile(t, filepath.Join(globalDir, "config.yaml"), `version: 4
-providers:
-  stub:
-    url: http://127.0.0.1:9
-    auth:
-      type: no_auth
-    enabled: true
-models:
-  stub/m1:
-    provider: stub
-    enabled: true
-  stub/m2:
-    provider: stub
-    enabled: true
-modelgroups:
-  failover:
-    - stub/m1
-    - stub/m2
-`)
-	testutil.WriteFile(t, filepath.Join(projectDir, "config.yaml"), `version: 4
-modelgroups:
-  failover:
-    - stub/m1
-    - stub/m2
-`)
-	res := target.Resolved{ID: "layered", CanonicalRoot: projectDir}
-	b := Builder{TempRoot: t.TempDir(), AuthMode: AuthInert, Sources: FSMaterializer{GlobalDir: globalDir}}
-	c, err := b.Build(context.Background(), res, reconcile.Plan{TargetID: res.ID}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Cleanup() })
-	cfg := readStagedConfig(t, c.ConfigDir)
-	if got := configGet(t, cfg, "modelgroups.failover"); !reflect.DeepEqual(got, []any{"stub/m1", "stub/m2", "stub/m1", "stub/m2"}) {
-		t.Fatalf("staged failover = %#v, want global-first duplicate-preserving composition", got)
-	}
-	if _, err := os.Stat(filepath.Join(c.PublishDir, "config.yaml")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("no-op project plan unexpectedly published config: %v", err)
-	}
-	plan := reconcile.Plan{TargetID: res.ID, Edits: []reconcile.FieldEdit{{File: "config.yaml", Path: []string{"modelgroups", "failover"}, Sequence: []string{"stub/m2"}}}}
-	publishDir := t.TempDir()
-	if err := buildPublishDir(publishDir, Layer{Config: []byte("version: 4\nmodelgroups:\n  failover:\n    - stub/m1\n")}, Layer{Config: []byte("version: 4\nmodelgroups:\n  failover:\n    - stub/m2\n")}, true, plan); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(publishDir, "config.yaml"))
-	if err != nil || bytes.Contains(data, []byte("stub/m1")) {
-		t.Fatalf("project publication synthesized global content: err=%v config=%s", err, data)
-	}
-}
-
-// TestBuildCompleteRootAndNeutralWorkdir folds global + project into one
-// effective config (project wins), copies every effective definition, applies
-// edits only in staging, and records a separate neutral ConfigDir/WorkingDir.
+// TestBuildCompleteRootAndNeutralWorkdir copies the global validation inputs,
+// applies edits only in staging, and records a separate neutral working directory.
 func TestBuildCompleteRootAndNeutralWorkdir(t *testing.T) {
 	live := layeredFixture(t)
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Cleanup() })
 
 	cfg := readStagedConfig(t, c.ConfigDir)
-	// Project wins on defaults.full and codex/gpt.enabled, while the untouched
-	// zai/glm comes from the global layer.
-	if got := configGet(t, cfg, "defaults.full"); got != "codex/gpt" {
-		t.Fatalf("defaults.full = %v want codex/gpt (project wins)", got)
+	// The global defaults and models remain present alongside plan edits.
+	if got := configGet(t, cfg, "defaults.full"); got != "zai/glm" {
+		t.Fatalf("defaults.full = %v want global value", got)
 	}
 	if got := configGet(t, cfg, "models.codex/gpt.enabled"); got != true {
 		t.Fatalf("codex/gpt.enabled = %v want true (plan edit applied)", got)
@@ -337,7 +279,7 @@ func TestBuildCompleteRootAndNeutralWorkdir(t *testing.T) {
 		t.Fatalf("base_url = %v want global value", got)
 	}
 	// Every effective definition is present.
-	for _, rel := range []string{"subagents/global.md", "subagents/project.md"} {
+	for _, rel := range []string{"subagents/global.md"} {
 		if _, err := os.Stat(filepath.Join(c.ConfigDir, rel)); err != nil {
 			t.Fatalf("missing effective definition %s: %v", rel, err)
 		}
@@ -345,20 +287,8 @@ func TestBuildCompleteRootAndNeutralWorkdir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(c.UserConfigDir, "polytoken", "config.yaml")); err != nil {
 		t.Fatalf("missing staged user config: %v", err)
 	}
-	userProject, err := os.ReadFile(filepath.Join(c.UserConfigDir, "polytoken", "subagents", "project.md"))
-	if err != nil || !bytes.Contains(userProject, []byte("- zai/glm")) {
-		t.Fatalf("user config did not receive plan edit: err=%v content=%s", err, userProject)
-	}
-	// The plan edit rewrote the project definition's model + fallback.
-	pj, err := os.ReadFile(filepath.Join(c.ConfigDir, "subagents", "project.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(pj, []byte("model: codex/gpt")) {
-		t.Fatalf("project def model not edited:\n%s", pj)
-	}
-	if !bytes.Contains(pj, []byte("- zai/glm")) {
-		t.Fatalf("project def fallback not edited:\n%s", pj)
+	if _, err := os.Stat(filepath.Join(c.ConfigDir, "subagents", "project.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("project definition entered staging: %v", err)
 	}
 	// WorkingDir is separate from the live project root and has no .polytoken.
 	if filepath.Clean(c.WorkingDir) == filepath.Clean(live.ProjectRoot) {
@@ -377,7 +307,7 @@ func TestBuildCompleteRootAndNeutralWorkdir(t *testing.T) {
 func TestBuildDoesNotMutateLive(t *testing.T) {
 	live := layeredFixture(t)
 	before := testutil.Snapshot(t, live.Root)
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +322,7 @@ func TestBuildDoesNotMutateLive(t *testing.T) {
 // root and that a second call is a no-op.
 func TestCleanupRemovesRootAndIsIdempotent(t *testing.T) {
 	live := layeredFixture(t)
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +349,7 @@ func TestCleanupOnEveryExit(t *testing.T) {
 	// success: build then explicit cleanup. The Builder that runs the build is
 	// the same one whose TempRoot we predict the root from.
 	b := builderWith(t, live, AuthInert)
-	c, err := b.Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := b.Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,14 +369,14 @@ func TestCleanupOnEveryExit(t *testing.T) {
 	renderPlan := reconcile.Plan{TargetID: live.Target.ID, Edits: []reconcile.FieldEdit{
 		{File: "ghost/missing.md", Path: []string{"polytoken", "model"}, Scalar: strPtr("codex/gpt")},
 	}}
-	if _, err := rb.Build(context.Background(), live.Target, renderPlan, nil); err == nil {
+	if _, err := rb.Build(context.Background(), live.Target, renderPlan); err == nil {
 		t.Fatal("expected render error")
 	}
 	assertGone(t, "render", root)
 
 	// cancel: the context is cancelled mid-build — after root creation but
 	// before stage() finishes — by a Sources wrapper that cancels during the
-	// project-layer materialization, so the next ctx.Err() gate in stage()
+	// global source materialization, so the next ctx.Err() gate in stage()
 	// observes the cancellation and exercises the real failure-handling
 	// cleanup path. This is deterministic (no timing race): cancellation lands
 	// synchronously inside the build, after the root already exists.
@@ -454,7 +384,7 @@ func TestCleanupOnEveryExit(t *testing.T) {
 	root = stageRoot(cb.TempRoot, live.Target.ID)
 	ctx, cancel := context.WithCancel(context.Background())
 	cb.Sources = cancelDuringProject{inner: live.Sources, cancel: cancel}
-	if _, err := cb.Build(ctx, live.Target, live.Plan, nil); err == nil {
+	if _, err := cb.Build(ctx, live.Target, live.Plan); err == nil {
 		t.Fatal("expected cancel error")
 	}
 	assertGone(t, "cancel", root)
@@ -463,21 +393,21 @@ func TestCleanupOnEveryExit(t *testing.T) {
 	// timeout: a context whose deadline elapses mid-build — after root
 	// creation but before stage() finishes — so a later ctx.Err() gate
 	// observes context.DeadlineExceeded and the real cleanup path runs. The
-	// deadlineDuringProject wrapper blocks inside Project() (which runs after
+	// deadlineDuringProject wrapper blocks inside Global() (which runs after
 	// the root is created) until the near-future deadline passes.
 	tb := builderWith(t, live, AuthInert)
 	root = stageRoot(tb.TempRoot, live.Target.ID)
 	tctx, tcancel := context.WithDeadline(context.Background(), time.Now().Add(10*time.Millisecond))
 	defer tcancel()
 	tb.Sources = deadlineDuringProject{inner: live.Sources}
-	if _, err := tb.Build(tctx, live.Target, live.Plan, nil); err == nil {
+	if _, err := tb.Build(tctx, live.Target, live.Plan); err == nil {
 		t.Fatal("expected timeout error")
 	}
 	assertGone(t, "timeout", root)
 }
 
 // cancelDuringProject wraps a SourceMaterializer and cancels the build context
-// during Project() materialization — after the staging root already exists. The
+// during Global() materialization — after the staging root already exists. The
 // next ctx.Err() gate in stage() then observes the cancellation and exercises
 // the real failure-handling cleanup path.
 type cancelDuringProject struct {
@@ -486,15 +416,12 @@ type cancelDuringProject struct {
 }
 
 func (c cancelDuringProject) Global(ctx context.Context) (Layer, error) {
-	return c.inner.Global(ctx)
-}
-
-func (c cancelDuringProject) Project(ctx context.Context, res target.Resolved) (Layer, bool, error) {
+	layer, err := c.inner.Global(ctx)
 	c.cancel()
-	return c.inner.Project(ctx, res)
+	return layer, err
 }
 
-// deadlineDuringProject wraps a SourceMaterializer and blocks inside Project()
+// deadlineDuringProject wraps a SourceMaterializer and blocks inside Global()
 // (which runs after root creation) until the context's deadline elapses, so a
 // later ctx.Err() gate in stage() observes context.DeadlineExceeded and the
 // real failure-handling cleanup path runs.
@@ -503,15 +430,8 @@ type deadlineDuringProject struct {
 }
 
 func (d deadlineDuringProject) Global(ctx context.Context) (Layer, error) {
-	return d.inner.Global(ctx)
-}
-
-func (d deadlineDuringProject) Project(ctx context.Context, res target.Resolved) (Layer, bool, error) {
-	// Block until the deadline elapses. The deadline is set by the caller to
-	// a few milliseconds in the future, so this returns quickly but only
-	// after the staging root has already been created by Build.
 	<-ctx.Done()
-	return Layer{}, false, ctx.Err()
+	return Layer{}, ctx.Err()
 }
 
 func assertGone(t *testing.T, stage, root string) {
@@ -524,7 +444,7 @@ func assertGone(t *testing.T, stage, root string) {
 // TestPrivatePermissions asserts dirs are 0700 and files 0600 in staging.
 func TestPrivatePermissions(t *testing.T) {
 	live := layeredFixture(t)
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +461,6 @@ func TestPrivatePermissions(t *testing.T) {
 	for _, file := range []string{
 		filepath.Join(c.ConfigDir, "config.yaml"),
 		filepath.Join(c.ConfigDir, "subagents", "global.md"),
-		filepath.Join(c.ConfigDir, "subagents", "project.md"),
 	} {
 		info, err := os.Stat(file)
 		if err != nil {
@@ -563,7 +482,7 @@ func TestConflictingLiveIsolation(t *testing.T) {
 	// (outside .polytoken) that must never appear in staging.
 	testutil.WriteFile(t, filepath.Join(live.ProjectRoot, "stray.md"),
 		"---\npolytoken:\n  model: evil/stray\n---\nbody\n")
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,7 +513,7 @@ func TestAuthInertIgnoresSecretNamedAuxiliaryFile(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "credentials.json"),
 		`{"token":"`+leaked+`"}`)
 	live.Sources = FSMaterializer{GlobalDir: filepath.Join(live.Root, "global")}
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatalf("staging failed on a foreign secret-named file: %v", err)
 	}
@@ -641,7 +560,7 @@ func assertTreeFreeOf(t *testing.T, root, needle string) {
 // an inert placeholder.
 func TestAuthInertRedactsSecrets(t *testing.T) {
 	live := layeredFixture(t)
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +581,7 @@ func TestAuthInertRedactsSecrets(t *testing.T) {
 // auth values verbatim (no expansion) under restrictive permissions.
 func TestAuthTransientSourceRetainsSecrets(t *testing.T) {
 	live := layeredFixture(t)
-	c, err := builderWith(t, live, AuthTransientSource).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthTransientSource).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -688,7 +607,7 @@ func TestAuthTransientSourceRetainsSecrets(t *testing.T) {
 func TestAuthUndecidedErrors(t *testing.T) {
 	live := layeredFixture(t)
 	b := Builder{TempRoot: t.TempDir(), AuthMode: AuthUndecided, Sources: live.Sources}
-	_, err := b.Build(context.Background(), live.Target, live.Plan, nil)
+	_, err := b.Build(context.Background(), live.Target, live.Plan)
 	if err == nil {
 		t.Fatal("expected error for AuthUndecided")
 	}
@@ -708,7 +627,7 @@ func TestNoEnvSecretExpansion(t *testing.T) {
 		TempRoot: t.TempDir(),
 		AuthMode: AuthTransientSource,
 		Sources:  FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, reconcile.Plan{TargetID: "p"}, nil)
+	}.Build(context.Background(), res, reconcile.Plan{TargetID: "p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +653,7 @@ func TestGlobalTargetNoProjectLayer(t *testing.T) {
 		TempRoot: t.TempDir(),
 		AuthMode: AuthInert,
 		Sources:  FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"}, nil)
+	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +677,7 @@ func TestTimeoutContextIsHonored(t *testing.T) {
 	time.Sleep(2 * time.Millisecond) // ensure deadline passed
 	root := stageRoot(t.TempDir(), live.Target.ID)
 	b := Builder{TempRoot: filepath.Dir(root), AuthMode: AuthInert, Sources: live.Sources}
-	_, err := b.Build(ctx, live.Target, live.Plan, nil)
+	_, err := b.Build(ctx, live.Target, live.Plan)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -834,7 +753,7 @@ func TestStagingAcceptsPolytokenNamedFiles(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "facets", "polytoken-facet.md"), "# facet")
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "subagents", "polytoken-agents.md"), "# agents")
 	live.Sources = FSMaterializer{GlobalDir: filepath.Join(live.Root, "global")}
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatalf("staging rejected benign polytoken-named file: %v", err)
 	}
@@ -861,7 +780,7 @@ func TestStagingExcludesBackupWithSecrets(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "config.yaml.bak"),
 		"providers:\n  codex:\n    api_key: "+leaked+"\n")
 	live.Sources = FSMaterializer{GlobalDir: filepath.Join(live.Root, "global")}
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatalf("staging failed: %v", err)
 	}
@@ -923,7 +842,7 @@ func buildCatalogStage(t *testing.T) Candidate {
 		TempRoot: t.TempDir(),
 		AuthMode: AuthInert,
 		Sources:  FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), target.Resolved{ID: "global", Global: true}, reconcile.Plan{}, nil)
+	}.Build(context.Background(), target.Resolved{ID: "global", Global: true}, reconcile.Plan{})
 	if err != nil {
 		t.Fatalf("build candidate: %v", err)
 	}
@@ -991,7 +910,7 @@ func TestNoCatalogProviderYieldsNoEnvRefs(t *testing.T) {
 		TempRoot: t.TempDir(),
 		AuthMode: AuthInert,
 		Sources:  FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), target.Resolved{ID: "global", Global: true}, reconcile.Plan{}, nil)
+	}.Build(context.Background(), target.Resolved{ID: "global", Global: true}, reconcile.Plan{})
 	if err != nil {
 		t.Fatalf("build candidate: %v", err)
 	}
@@ -1074,7 +993,7 @@ func TestStagingAllowlistMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			live := layeredFixture(t)
 			tc.plant(t, &live)
-			c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+			c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 			if err != nil {
 				t.Fatalf("build: %v", err)
 			}
@@ -1104,12 +1023,12 @@ func TestAdmittedButMissingDefinitionKeepsPlainError(t *testing.T) {
 	plan := reconcile.Plan{TargetID: live.Target.ID, Edits: []reconcile.FieldEdit{
 		{File: "subagents/missing-typo.md", Path: []string{"polytoken", "model"}, Scalar: strPtr("codex/gpt")},
 	}}
-	_, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, plan, nil)
+	_, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, plan)
 	if err == nil {
 		t.Fatal("missing in-tree definition did not fail staging")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "read staged subagents/missing-typo.md") {
+	if !strings.Contains(msg, "only config.yaml edits are supported") {
 		t.Fatalf("expected the plain read error, got %q", msg)
 	}
 	if strings.Contains(msg, "outside the staging allowlist") {
@@ -1126,17 +1045,17 @@ func TestBuildPublishDirAllowlistFailClosed(t *testing.T) {
 	outside := reconcile.Plan{Edits: []reconcile.FieldEdit{
 		{File: "agents/research.md", Path: []string{"polytoken", "model"}, Scalar: strPtr("codex/gpt")},
 	}}
-	err := buildPublishDir(t.TempDir(), global, Layer{}, false, outside)
+	err := buildPublishDir(t.TempDir(), global, outside)
 	if err == nil || !strings.Contains(err.Error(),
-		`definition "agents/research.md" is outside the staging allowlist`) {
+		`only config.yaml edits are supported`) {
 		t.Fatalf("publish dir did not fail closed with the allowlist message: %v", err)
 	}
 	admitted := reconcile.Plan{Edits: []reconcile.FieldEdit{
 		{File: "subagents/missing-typo.md", Path: []string{"polytoken", "model"}, Scalar: strPtr("codex/gpt")},
 	}}
-	err = buildPublishDir(t.TempDir(), global, Layer{}, false, admitted)
+	err = buildPublishDir(t.TempDir(), global, admitted)
 	if err == nil || !strings.Contains(err.Error(),
-		`managed file "subagents/missing-typo.md" not found in source layers`) {
+		`only config.yaml edits are supported`) {
 		t.Fatalf("admitted-but-missing path lost the plain not-found error: %v", err)
 	}
 }
@@ -1152,7 +1071,7 @@ func TestStagedTreesAreByteIdentical(t *testing.T) {
 	live := layeredFixture(t)
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "watchdog.env"), "PUSHOVER_TOKEN=x\n")
 	testutil.WriteFile(t, filepath.Join(live.Root, "global", "skills", "debug", "SKILL.md"), "# debug")
-	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan, nil)
+	c, err := builderWith(t, live, AuthInert).Build(context.Background(), live.Target, live.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1189,7 +1108,7 @@ func TestStagedTreesAreByteIdentical(t *testing.T) {
 		t.Fatalf("staged trees diverge:\nconfigDir=%v\nuserTree=%v", sortedKeys(left), sortedKeys(right))
 	}
 	// Sanity: the compared trees are allowlist-shaped and non-trivial.
-	for _, rel := range []string{"config.yaml", "subagents/global.md", "subagents/project.md"} {
+	for _, rel := range []string{"config.yaml", "subagents/global.md"} {
 		if _, ok := left[rel]; !ok {
 			t.Fatalf("expected %s in the staged tree; got %v", rel, sortedKeys(left))
 		}

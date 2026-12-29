@@ -1,7 +1,7 @@
 // Package doctor produces health and drift diagnostics for the reconciler.
 //
-// Run collects findings from four injected inspectors (policy, targets, live
-// validation, and publication), surfaces every persisted pending target error
+// Run collects findings from three injected inspectors (policy, targets, and live
+// validation), surfaces every persisted pending target error
 // from the observed state, and ages recovered history by the configured
 // retention. Recovered-only history is informational and never actionable: if
 // no finding requires user action, the report's Actionable method returns false
@@ -88,12 +88,6 @@ type LiveValidator interface {
 	Findings(ctx context.Context) []Finding
 }
 
-// PublishInspector reports journal completeness, backup health, and permission
-// problems in the utility root.
-type PublishInspector interface {
-	Findings(ctx context.Context) []Finding
-}
-
 // Dependencies are the injected collaborators Run consults. Every dependency is
 // nil-safe: a nil inspector contributes no findings. Observed carries the
 // preloaded observed state (pending targets and recovered history) loaded once
@@ -105,7 +99,6 @@ type Dependencies struct {
 	Policy    PolicyInspector
 	Targets   TargetInspector
 	Validator LiveValidator
-	Publisher PublishInspector
 	// DesiredRaw is the bounded raw desired.yaml content used only to discover
 	// ignored legacy keys. It is never emitted in a finding.
 	DesiredRaw []byte
@@ -120,11 +113,9 @@ type Dependencies struct {
 	RecoveredRetention time.Duration
 	// QuotaProbes carries the preloaded per-provider quota probes. Run
 	// delegates them to the pure QuotaFindings classifier.
-	QuotaProbes []QuotaProbe
-	// ReconcilePending signals an interrupted quota-check reconcile (a leftover
-	// journal); when true Run emits a quota-reconcile-pending finding.
-	ReconcilePending bool
-	Now              func() time.Time
+	QuotaProbes    []QuotaProbe
+	GlobalTargetID string
+	Now            func() time.Time
 }
 
 // Run collects findings from every dependency, surfaces pending target errors
@@ -145,16 +136,15 @@ func Run(ctx context.Context, deps Dependencies) Report {
 	if deps.Validator != nil {
 		findings = append(findings, deps.Validator.Findings(ctx)...)
 	}
-	if deps.Publisher != nil {
-		findings = append(findings, deps.Publisher.Findings(ctx)...)
-	}
 
 	findings = append(findings, DiscoverabilityFindings(deps.DesiredRaw, deps.DesiredProviders, deps.Observed.Providers)...)
 
 	// Surface every persisted pending target error as an actionable finding.
 	ids := make([]string, 0, len(deps.Observed.Targets))
 	for id := range deps.Observed.Targets {
-		ids = append(ids, id)
+		if state.ActiveTarget(id, deps.GlobalTargetID) {
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
@@ -168,7 +158,7 @@ func Run(ctx context.Context, deps Dependencies) Report {
 	if deps.Now != nil {
 		now = deps.Now()
 	}
-	findings = append(findings, QuotaFindings(deps.QuotaProbes, deps.ReconcilePending, now)...)
+	findings = append(findings, QuotaFindings(deps.QuotaProbes, now)...)
 
 	// Age recovered history by the configured retention window.
 	retention := deps.RecoveredRetention

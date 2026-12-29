@@ -39,14 +39,13 @@ func TestRegisteredDefinitionOutsideAllowlistFailsClosed(t *testing.T) {
 		TempRoot: t.TempDir(),
 		AuthMode: staging.AuthInert,
 		Sources:  staging.FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, plan, nil)
+	}.Build(context.Background(), res, plan)
 	if err == nil {
 		t.Fatal("registered definition outside the allowlist did not fail staging")
 	}
 	sanitized := validate.DefaultSanitize([]byte(err.Error()))
 	for _, want := range []string{
-		`definition "agents/research.md" is outside the staging allowlist`,
-		"move it under facets/ or subagents/ or update the registered policy",
+		`only config.yaml edits are supported`,
 	} {
 		if !strings.Contains(sanitized, want) {
 			t.Fatalf("sanitized stage error %q does not contain %q", sanitized, want)

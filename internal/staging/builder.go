@@ -1,7 +1,6 @@
 // Package staging materializes complete, isolated Polytoken validation staging
-// roots for the polytoken-quota reconciler. For each target it folds the real
-// global source layer together with the registered project layer into one
-// private configuration directory, copies exactly the staging read allowlist —
+// roots for the polytoken-quota reconciler. It copies the global configuration
+// into a private directory using exactly the staging read allowlist —
 // config.yaml plus *.md definitions under facets/ and subagents/
 // (policy.InStagingAllowlist) — applies the reconciler's managed edits inside
 // staging only, and creates a co-located neutral working directory with no
@@ -21,6 +20,7 @@ package staging
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -73,14 +73,15 @@ const (
 // fetch. It is empty for static-only configs, leaving subprocess env isolation
 // unchanged.
 type Candidate struct {
-	Root          string
-	ConfigDir     string
-	WorkingDir    string
-	UserConfigDir string
-	PublishDir    string
-	TargetID      string
-	AuthEnvRefs   []string
-	cleanup       func() error
+	Root             string
+	ConfigDir        string
+	WorkingDir       string
+	UserConfigDir    string
+	PublishDir       string
+	TargetID         string
+	AuthEnvRefs      []string
+	SourceConfigHash [32]byte
+	cleanup          func() error
 }
 
 // Cleanup removes the staging root and neutral working directory. It is
@@ -146,14 +147,10 @@ type Layer struct {
 	Files  map[string][]byte
 }
 
-// SourceMaterializer abstracts reading the canonical global and project source
-// layers. Production uses real filesystem reads via FSMaterializer; tests use
-// fixture-backed implementations. Global returns the global layer; Project
-// returns the registered project layer for res and ok=true, or ok=false (with an
-// empty layer) for the global target, which has no project override.
+// SourceMaterializer reads the global source. Production uses filesystem reads;
+// tests may provide fixture-backed implementations.
 type SourceMaterializer interface {
 	Global(ctx context.Context) (Layer, error)
-	Project(ctx context.Context, res target.Resolved) (Layer, bool, error)
 }
 
 // Builder materializes isolated validation staging roots. TempRoot is the parent
@@ -170,13 +167,7 @@ type Builder struct {
 // neutral (no .polytoken) and never the live project root. On any failure
 // (render error, cancellation, timeout) the partial staging root is removed
 // before the error is returned.
-//
-// globalPlan, when non-nil and res is a project target, is the global target's
-// rendered plan. Its edits are applied to the validation copies so a project
-// candidate sees the same reconciled global layer the global target validates,
-// not stale live files (pq-m4k9). It is never applied to the project's publish
-// dir, which stays project-scoped.
-func (b Builder) Build(ctx context.Context, res target.Resolved, plan reconcile.Plan, globalPlan *reconcile.Plan) (Candidate, error) {
+func (b Builder) Build(ctx context.Context, res target.Resolved, plan reconcile.Plan) (Candidate, error) {
 	if b.AuthMode == AuthUndecided {
 		return Candidate{}, errors.New("staging: auth mode is undecided")
 	}
@@ -218,19 +209,21 @@ func (b Builder) Build(ctx context.Context, res target.Resolved, plan reconcile.
 	}
 	cleanup := newCleanup(root)
 	var authEnvRefs []string
-	if err := b.stage(ctx, configDir, userConfigDir, publishDir, workDir, res, plan, globalPlan, &authEnvRefs); err != nil {
+	var sourceConfigHash [32]byte
+	if err := b.stage(ctx, configDir, userConfigDir, publishDir, workDir, plan, &authEnvRefs, &sourceConfigHash); err != nil {
 		_ = cleanup()
 		return Candidate{}, err
 	}
 	return Candidate{
-		Root:          root,
-		ConfigDir:     configDir,
-		WorkingDir:    workDir,
-		UserConfigDir: userConfigDir,
-		PublishDir:    publishDir,
-		TargetID:      res.ID,
-		AuthEnvRefs:   authEnvRefs,
-		cleanup:       cleanup,
+		Root:             root,
+		ConfigDir:        configDir,
+		WorkingDir:       workDir,
+		UserConfigDir:    userConfigDir,
+		PublishDir:       publishDir,
+		TargetID:         res.ID,
+		AuthEnvRefs:      authEnvRefs,
+		SourceConfigHash: sourceConfigHash,
+		cleanup:          cleanup,
 	}, nil
 }
 
@@ -239,7 +232,7 @@ func (b Builder) Build(ctx context.Context, res target.Resolved, plan reconcile.
 // real-content copies of managed files (no secret redaction) with plan edits
 // applied, so publication never publishes the inert placeholders from configDir.
 // Any error leaves the caller responsible for removing root.
-func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir, workDir string, res target.Resolved, plan reconcile.Plan, globalPlan *reconcile.Plan, authEnvRefs *[]string) error {
+func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir, workDir string, plan reconcile.Plan, authEnvRefs *[]string, sourceConfigHash *[32]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -247,17 +240,11 @@ func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir
 	if err != nil {
 		return fmt.Errorf("global layer: %w", err)
 	}
-	var project Layer
-	if !res.Global {
-		project, _, err = b.Sources.Project(ctx, res)
-		if err != nil {
-			return fmt.Errorf("project layer: %w", err)
-		}
-	}
+	*sourceConfigHash = sha256.Sum256(global.Config)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cfgBytes, refs, err := buildEffectiveConfig(global.Config, project.Config, b.AuthMode)
+	cfgBytes, refs, err := buildEffectiveConfig(global.Config, b.AuthMode)
 	if err != nil {
 		return fmt.Errorf("merge config: %w", err)
 	}
@@ -270,7 +257,7 @@ func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir
 	if err := writeStaged(filepath.Join(userConfigDir, "polytoken", stagedConfigFile), cfgBytes); err != nil {
 		return err
 	}
-	for rel, data := range mergeFiles(global.Files, project.Files) {
+	for rel, data := range global.Files {
 		// Defensive: the production reader already filters at discovery, but
 		// injected custom Sources must never widen the staged trees beyond the
 		// allowlist (policy.InStagingAllowlist). Non-allowlisted files are
@@ -291,18 +278,6 @@ func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// A project candidate's global layer must mirror the reconciled global view
-	// the global target validates, not stale live files that polytoken will
-	// reject (pq-m4k9). Apply the global plan to the validation copies only;
-	// the project's own publish dir stays project-scoped.
-	if globalPlan != nil && !res.Global {
-		if err := applyPlanEdits(configDir, *globalPlan); err != nil {
-			return fmt.Errorf("apply global edits: %w", err)
-		}
-		if err := applyPlanEdits(filepath.Join(userConfigDir, "polytoken"), *globalPlan); err != nil {
-			return fmt.Errorf("apply global user edits: %w", err)
-		}
-	}
 	if err := applyPlanEdits(configDir, plan); err != nil {
 		return fmt.Errorf("apply edits: %w", err)
 	}
@@ -311,11 +286,8 @@ func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir
 	}
 	// Build the publish dir: real-content config (no secret redaction) with
 	// plan edits applied. The validation configDir may carry inert placeholders
-	// under AuthInert; the publish dir never does. Only managed files are
-	// written (the publisher only touches files in the plan); a project
-	// candidate's config.yaml — when the plan edits it at all — stays
-	// project-scoped (pq-m4k10).
-	if err := buildPublishDir(publishDir, global, project, !res.Global, plan); err != nil {
+	// under AuthInert; the publish dir never does.
+	if err := buildPublishDir(publishDir, global, plan); err != nil {
 		return fmt.Errorf("build publish dir: %w", err)
 	}
 	if err := os.MkdirAll(workDir, dirPerm); err != nil {
@@ -330,12 +302,14 @@ func (b Builder) stage(ctx context.Context, configDir, userConfigDir, publishDir
 }
 
 // applyPlanEdits translates the reconcile.FieldEdits into document.Edit calls
-// and applies them to the staged copies only. Config edits target config.yaml
-// via EditYAML; definition edits target their frontmatter via EditFrontmatter.
+// and applies them to the staged config.yaml only.
 func applyPlanEdits(configDir string, plan reconcile.Plan) error {
 	byFile := make(map[string][]document.Edit)
 	var order []string
 	for _, fe := range plan.Edits {
+		if fe.File != stagedConfigFile {
+			return fmt.Errorf("staging: only config.yaml edits are supported")
+		}
 		if _, ok := byFile[fe.File]; !ok {
 			order = append(order, fe.File)
 		}
@@ -346,23 +320,9 @@ func applyPlanEdits(configDir string, plan reconcile.Plan) error {
 		stagedPath := filepath.Join(configDir, filepath.FromSlash(file))
 		raw, err := os.ReadFile(stagedPath)
 		if err != nil {
-			// Fail closed (pq staging read-allowlist): a registered definition
-			// outside the allowlist was never staged, so its absence must name
-			// the file with move-or-deregister guidance instead of a raw
-			// read error. Paths the predicate would admit keep the plain
-			// read error — an in-tree deleted or typo'd path must not receive
-			// move-the-file advice.
-			if !policy.InStagingAllowlist(file) {
-				return fmt.Errorf(allowlistFailureFmt, file)
-			}
 			return fmt.Errorf("read staged %s: %w", file, err)
 		}
-		var out []byte
-		if file == stagedConfigFile {
-			out, err = document.EditYAML(raw, edits)
-		} else {
-			out, err = document.EditFrontmatter(raw, edits)
-		}
+		out, err := document.EditYAML(raw, edits)
 		if err != nil {
 			return fmt.Errorf("edit staged %s: %w", file, err)
 		}
@@ -380,68 +340,20 @@ func applyPlanEdits(configDir string, plan reconcile.Plan) error {
 // publication never clobbers live auth blocks with inert placeholders. The
 // publish dir is created with restrictive permissions (0700) and is cleaned up
 // with the rest of the staging root.
-//
-// projectScoped selects the config.yaml publication base. A project candidate
-// publishes the project's own config bytes: the merged global+project config
-// is the validation-only representation and must never become a publication
-// input (pq-m4k10) — merged bytes would install every global-only key (and
-// any global auth content) into the project's live config.yaml, which
-// polytoken's project layer then rejects. The global target publishes the
-// merged config (its project layer is empty, so that is the global config).
-func buildPublishDir(publishDir string, global, project Layer, projectScoped bool, plan reconcile.Plan) error {
+func buildPublishDir(publishDir string, global Layer, plan reconcile.Plan) error {
 	// Collect the unique set of managed files from the plan.
 	seen := map[string]bool{}
 	for _, fe := range plan.Edits {
+		if fe.File != stagedConfigFile {
+			return fmt.Errorf("staging: only config.yaml edits are supported")
+		}
 		seen[fe.File] = true
 	}
-	// Build the real (un-redacted) config once.
-	var cfgBytes []byte
-	var err error
-	switch {
-	case projectScoped:
-		cfgBytes = project.Config
-	case plan.ProviderOnly:
-		// Provider-only plans publish the raw global layer with the exact
-		// plan edits applied: the gate only ever edits enrolled global
-		// providers.<id>.enabled fields and must preserve every unrelated
-		// byte, so the merged effective config (a parse-and-remarshal) is
-		// never a publication base.
-		cfgBytes = global.Config
-	default:
-		cfgBytes, _, err = buildEffectiveConfig(global.Config, project.Config, AuthTransientSource)
-		if err != nil {
-			return err
-		}
-	}
+	// Publish global edits against the original bytes, never the validation copy.
+	cfgBytes := global.Config
 	for file := range seen {
 		stagedPath := filepath.Join(publishDir, filepath.FromSlash(file))
-		var raw []byte
-		if file == stagedConfigFile {
-			raw = cfgBytes
-		} else {
-			// Fail closed on the publish side too (pq staging read-allowlist):
-			// a plan-referenced path outside the allowlist gets the allowlist
-			// message, whether or not a (custom) source layer happens to carry
-			// it; admitted-but-missing paths keep the plain not-found error.
-			if !policy.InStagingAllowlist(file) {
-				return fmt.Errorf(allowlistFailureFmt, file)
-			}
-			// Definition files come from the merged source layers verbatim
-			// (no secret redaction is needed: they carry model names, not
-			// auth values).
-			merged := mergeFiles(global.Files, project.Files)
-			data, ok := merged[file]
-			if !ok {
-				return fmt.Errorf("managed file %q not found in source layers", file)
-			}
-			raw = data
-		}
-		var out []byte
-		if file == stagedConfigFile {
-			out, err = document.EditYAML(raw, editsForFile(plan, file))
-		} else {
-			out, err = document.EditFrontmatter(raw, editsForFile(plan, file))
-		}
+		out, err := document.EditYAML(cfgBytes, editsForFile(plan, file))
 		if err != nil {
 			return fmt.Errorf("edit publish %s: %w", file, err)
 		}
@@ -483,24 +395,28 @@ func fieldToEdit(fe reconcile.FieldEdit) document.Edit {
 	return e
 }
 
-// buildEffectiveConfig deep-merges the global and project config layers (project
-// wins), applies the auth branch, and marshals the result. Parsing through a map
+// buildEffectiveConfig applies the auth branch to the global config and marshals
+// the result. Parsing through a map
 // guarantees no environment-variable secret expansion: values stay literal.
 // Under AuthInert, source secrets are replaced with inert placeholders — except
 // for catalog/dynamic providers, whose real auth is preserved verbatim because
 // polytoken doctor needs it for its live dynamic-catalog fetch.
-func buildEffectiveConfig(global, project []byte, mode AuthMode) ([]byte, []string, error) {
+func buildEffectiveConfig(global []byte, mode AuthMode) ([]byte, []string, error) {
 	g, err := decodeConfig(global)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse global: %w", err)
 	}
-	p, err := decodeConfig(project)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse project: %w", err)
-	}
-	merged, err := mergeEffectiveConfig(g, p)
-	if err != nil {
-		return nil, nil, err
+	merged := g
+	if groups, ok := merged["modelgroups"]; ok {
+		parsed, err := groupMap(groups)
+		if err != nil {
+			return nil, nil, fmt.Errorf("global modelgroups: %w", err)
+		}
+		normalized := make(map[string]any, len(parsed))
+		for name, leaves := range parsed {
+			normalized[name] = leaves
+		}
+		merged["modelgroups"] = normalized
 	}
 	var authEnvRefs []string
 	if mode == AuthInert {
@@ -528,44 +444,6 @@ func decodeConfig(b []byte) (map[string]any, error) {
 		m = map[string]any{}
 	}
 	return m, nil
-}
-
-// mergeEffectiveConfig overlays the project layer onto global config while
-// preserving the supported binary's global-first concatenation for modelgroups.
-// The modelgroups section accepts only a map of scalar or flat sequence leaves;
-// unsupported shapes fail closed rather than being flattened or misrepresented.
-func mergeEffectiveConfig(global, project map[string]any) (map[string]any, error) {
-	merged := deepMerge(global, project)
-	globalGroups, hasGlobal := global["modelgroups"]
-	projectGroups, hasProject := project["modelgroups"]
-	if !hasGlobal && !hasProject {
-		return merged, nil
-	}
-	groups := map[string]any{}
-	if hasGlobal {
-		parsed, err := groupMap(globalGroups)
-		if err != nil {
-			return nil, fmt.Errorf("global modelgroups: %w", err)
-		}
-		for name, leaves := range parsed {
-			groups[name] = leaves
-		}
-	}
-	if hasProject {
-		parsed, err := groupMap(projectGroups)
-		if err != nil {
-			return nil, fmt.Errorf("project modelgroups: %w", err)
-		}
-		for name, leaves := range parsed {
-			if prior, ok := groups[name]; ok {
-				groups[name] = append(prior.([]any), leaves...)
-			} else {
-				groups[name] = leaves
-			}
-		}
-	}
-	merged["modelgroups"] = groups
-	return merged, nil
 }
 
 func groupMap(value any) (map[string][]any, error) {
@@ -596,41 +474,6 @@ func groupMap(value any) (map[string][]any, error) {
 		}
 	}
 	return out, nil
-}
-
-// deepMerge returns a new map that overlays src onto dst, recursing into nested
-// maps (project wins at every level). Scalars, sequences, and non-map values
-// from src replace dst's. Neither input is mutated.
-func deepMerge(dst, src map[string]any) map[string]any {
-	out := make(map[string]any, len(dst)+len(src))
-	for k, v := range dst {
-		out[k] = v
-	}
-	for k, v := range src {
-		if existing, ok := out[k]; ok {
-			if em, eok := existing.(map[string]any); eok {
-				if vm, vok := v.(map[string]any); vok {
-					out[k] = deepMerge(em, vm)
-					continue
-				}
-			}
-		}
-		out[k] = v
-	}
-	return out
-}
-
-// mergeFiles overlays project files onto global files (project wins on a shared
-// relative path). Neither input is mutated.
-func mergeFiles(global, project map[string][]byte) map[string][]byte {
-	out := make(map[string][]byte, len(global)+len(project))
-	for k, v := range global {
-		out[k] = v
-	}
-	for k, v := range project {
-		out[k] = v
-	}
-	return out
 }
 
 // authValueKeys names leaf keys whose scalar values are treated as secret-bearing
@@ -792,22 +635,6 @@ func (m FSMaterializer) Global(ctx context.Context) (Layer, error) {
 	return readLayer(m.GlobalDir)
 }
 
-// Project reads the project layer from res.CanonicalRoot, or returns ok=false
-// for the global target.
-func (m FSMaterializer) Project(ctx context.Context, res target.Resolved) (Layer, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return Layer{}, false, err
-	}
-	if res.Global {
-		return Layer{}, false, nil
-	}
-	layer, err := readLayer(res.CanonicalRoot)
-	if err != nil {
-		return Layer{}, false, err
-	}
-	return layer, true, nil
-}
-
 // readLayer reads exactly the staging read allowlist under dir: config.yaml at
 // the root (returned as Config) plus every *.md file under facets/ and
 // subagents/ (policy.InStagingAllowlist), keyed by forward-slash relative
@@ -943,10 +770,3 @@ const (
 	dirPerm          = 0o700
 	filePerm         = 0o600
 )
-
-// allowlistFailureFmt is the fail-closed message for a registered definition
-// path outside the staging read allowlist (policy.InStagingAllowlist), emitted
-// at both plan-edit failure sites (applyPlanEdits, buildPublishDir). It names
-// the file and gives move-or-deregister guidance; the coordinator sanitizes it
-// with validate.DefaultSanitize when persisting the pending.
-const allowlistFailureFmt = "definition %q is outside the staging allowlist (config.yaml, facets/, subagents/); move it under facets/ or subagents/ or update the registered policy"

@@ -23,7 +23,6 @@ var defaultOperational = Operational{
 	ValidationTimeout:  30 * time.Second,
 	LockWait:           10 * time.Second,
 	RecoveredRetention: 7 * 24 * time.Hour,
-	BackupCount:        1,
 }
 
 // quota freshness is carried by DefaultQuotaFreshness (types.go).
@@ -48,6 +47,13 @@ func loadBytes(data []byte) (Desired, error) {
 	}
 	if w.Version != supportedVersion {
 		return Desired{}, fmt.Errorf("policy: unsupported or missing version %d (want %d)", w.Version, supportedVersion)
+	}
+
+	if len(w.Projects) > 0 {
+		return Desired{}, errors.New("policy: projects is no longer supported; remove projects")
+	}
+	if w.Global != nil && w.Global.definitionsSet {
+		return Desired{}, errors.New("policy: global.definitions is no longer supported; remove global.definitions")
 	}
 
 	mode, err := modeFromWire(w.Mode)
@@ -148,14 +154,6 @@ func loadBytes(data []byte) (Desired, error) {
 
 	if d.Global, err = targetFromWire(w.Global, true, modelOwner); err != nil {
 		return Desired{}, fmt.Errorf("policy: global target: %w", err)
-	}
-	d.Projects = make([]Target, 0, len(w.Projects))
-	for i := range w.Projects {
-		t, err := targetFromWire(&w.Projects[i].targetWire, false, modelOwner)
-		if err != nil {
-			return Desired{}, fmt.Errorf("policy: project %d: %w", i, err)
-		}
-		d.Projects = append(d.Projects, t)
 	}
 	return d, nil
 }
@@ -267,12 +265,6 @@ func targetFromWire(w *targetWire, global bool, modelOwner map[string]MappingID)
 			return Target{}, fmt.Errorf("chain %q: %w", c.name, err)
 		}
 	}
-	for _, dw := range w.Definitions {
-		if err := validateChain(modelOwner, dw.Chain); err != nil {
-			return Target{}, fmt.Errorf("definition %q: %w", dw.Path, err)
-		}
-		t.Definitions = append(t.Definitions, Definition{Path: dw.Path, Chain: append(Chain(nil), dw.Chain...)})
-	}
 	return t, nil
 }
 
@@ -292,13 +284,6 @@ func operationalFromWire(w *operationalWire) (Operational, error) {
 	if err != nil {
 		return Operational{}, err
 	}
-	bc := defaultOperational.BackupCount
-	if w.BackupCount != nil {
-		bc = *w.BackupCount
-	}
-	if bc <= 0 {
-		return Operational{}, fmt.Errorf("policy: operational backup_count must be >= 1, got %d", bc)
-	}
 	if vt <= 0 || lw <= 0 || rr <= 0 {
 		return Operational{}, errors.New("policy: operational durations must be positive")
 	}
@@ -306,7 +291,7 @@ func operationalFromWire(w *operationalWire) (Operational, error) {
 	if err != nil {
 		return Operational{}, err
 	}
-	return Operational{ValidationTimeout: vt, LockWait: lw, RecoveredRetention: rr, BackupCount: bc, NoticePath: w.NoticePath, OnChange: actions}, nil
+	return Operational{ValidationTimeout: vt, LockWait: lw, RecoveredRetention: rr, NoticePath: w.NoticePath, OnChange: actions}, nil
 }
 
 // onChangeFromWire validates and resolves the optional on_change action list:
@@ -356,28 +341,10 @@ type docWire struct {
 	Mode        string                 `yaml:"mode"`
 	Providers   map[string]mappingWire `yaml:"providers"`
 	Global      *targetWire            `yaml:"global"`
-	Projects    []projectWire          `yaml:"projects"`
+	Projects    []yaml.Node            `yaml:"projects"`
 	Operational *operationalWire       `yaml:"operational"`
 	Routing     *routingWire           `yaml:"routing"`
 	Selection   *selectionWire         `yaml:"selection"`
-}
-
-// projectWire is one entry of the top-level `projects` sequence. It records the
-// observed top-level keys so provider-only load can reject unsupported project
-// fields exactly; legacy load decodes the same wire shape and ignores unknown
-// keys as before.
-type projectWire struct {
-	targetWire
-	keys []string
-}
-
-func (p *projectWire) UnmarshalYAML(value *yaml.Node) error {
-	if value.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(value.Content); i += 2 {
-			p.keys = append(p.keys, value.Content[i].Value)
-		}
-	}
-	return value.Decode(&p.targetWire)
 }
 
 // adapterNames lists every built-in quota adapter name for provider-only
@@ -408,13 +375,9 @@ func modeFromWire(s string) (PolicyMode, error) {
 }
 
 // loadProviderOnly parses the strictly opt-in provider-only policy: enrolled
-// Polytoken provider IDs with optional quota adapter configuration, a global
-// target, and registered project roots for read-only global+project safety
-// assessment. Legacy target/model fields — model enumeration, chain definitions,
-// and the routing/selection sections — conflict with the mode and are rejected
-// without mutating anything, so a mixed file can never half-convert an
-// installation. Project entries carry exactly id and root: any other field
-// (legacy chains, definitions, or unsupported keys) is rejected.
+// Polytoken provider IDs with optional quota adapter configuration and a global
+// target. Legacy target/model fields and routing/selection sections conflict with
+// the mode and are rejected without mutating anything.
 func loadProviderOnly(w docWire) (Desired, error) {
 	if len(w.Providers) == 0 {
 		return Desired{}, errors.New("policy: provider-only policy must enroll at least one provider")
@@ -455,11 +418,6 @@ func loadProviderOnly(w docWire) (Desired, error) {
 	if w.Selection != nil {
 		return Desired{}, errors.New("policy: provider-only policy must not set selection (model selection is a legacy behavior)")
 	}
-	projects, err := providerOnlyProjectRoots(w.Projects)
-	if err != nil {
-		return Desired{}, err
-	}
-	d.Projects = projects
 	if w.Global == nil {
 		return Desired{}, errors.New("policy: provider-only policy requires a global target with a root")
 	}
@@ -497,40 +455,7 @@ func providerOnlyTargetFromWire(w *targetWire) error {
 			return fmt.Errorf("chain %q is a legacy field and conflicts with provider-only mode (remove it)", c.name)
 		}
 	}
-	if len(w.Definitions) > 0 {
-		return errors.New("definitions are legacy fields and conflict with provider-only mode (remove them)")
-	}
 	return nil
-}
-
-// providerOnlyProjectRoots converts strictly-shaped project entries into
-// id/root-only targets. Provider-only projects register reconciliation roots so
-// read-only safety assessment can cover every registered target; they carry no
-// legacy chains, definitions, or any other field. Non-empty unique ids and
-// roots are required, and the document order is preserved.
-func providerOnlyProjectRoots(wire []projectWire) ([]Target, error) {
-	projects := make([]Target, 0, len(wire))
-	seen := make(map[string]bool, len(wire))
-	for i, pw := range wire {
-		for _, key := range pw.keys {
-			if key != "id" && key != "root" {
-				return nil, fmt.Errorf("policy: project %d: field %q is not supported in provider-only mode (projects register id and root only)", i, key)
-			}
-		}
-		id := strings.TrimSpace(pw.ID)
-		if id == "" {
-			return nil, fmt.Errorf("policy: project %d: provider-only projects require a non-empty id", i)
-		}
-		if strings.TrimSpace(pw.Root) == "" {
-			return nil, fmt.Errorf("policy: project %q: provider-only projects require a non-empty root", id)
-		}
-		if seen[id] {
-			return nil, fmt.Errorf("policy: project %q is registered more than once", id)
-		}
-		seen[id] = true
-		projects = append(projects, Target{ID: id, Root: pw.Root})
-	}
-	return projects, nil
 }
 
 type mappingWire struct {
@@ -583,12 +508,8 @@ type operationalWire struct {
 	ValidationTimeout  string `yaml:"validation_timeout"`
 	LockWait           string `yaml:"lock_wait"`
 	RecoveredRetention string `yaml:"recovered_retention"`
-	// BackupCount is a pointer so an omitted key (nil) can default to 1 while
-	// an explicit zero or negative value is still rejected. One pre-apply
-	// backup per managed file is the minimum viable rollback point; the
-	// runtime publisher prunes each file's backups oldest-first to this count
-	// as the file changes.
-	BackupCount *int `yaml:"backup_count"`
+	// Older policies may contain backup_count; it is ignored.
+	BackupCount any `yaml:"backup_count"`
 	// NoticePath is optional; empty means the default notice location.
 	NoticePath string `yaml:"notice_path"`
 	// OnChange is the optional list of post-commit host actions.
@@ -603,18 +524,32 @@ type onChangeWire struct {
 }
 
 type targetWire struct {
-	ID          string           `yaml:"id"`
-	Root        string           `yaml:"root"`
-	Full        Chain            `yaml:"full"`
-	Mini        Chain            `yaml:"mini"`
-	Nano        Chain            `yaml:"nano"`
-	Classifier  Chain            `yaml:"classifier"`
-	Definitions []definitionWire `yaml:"definitions"`
+	ID             string    `yaml:"id"`
+	Root           string    `yaml:"root"`
+	Full           Chain     `yaml:"full"`
+	Mini           Chain     `yaml:"mini"`
+	Nano           Chain     `yaml:"nano"`
+	Classifier     Chain     `yaml:"classifier"`
+	Definitions    yaml.Node `yaml:"definitions"`
+	definitionsSet bool
 }
 
-type definitionWire struct {
-	Path  string `yaml:"path"`
-	Chain Chain  `yaml:"chain"`
+func (t *targetWire) UnmarshalYAML(value *yaml.Node) error {
+	type plain targetWire
+	var decoded plain
+	if err := value.Decode(&decoded); err != nil {
+		return err
+	}
+	*t = targetWire(decoded)
+	t.definitionsSet = t.Definitions.Kind != 0
+	if value.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(value.Content); i += 2 {
+			if value.Content[i].Value == "definitions" {
+				t.definitionsSet = true
+			}
+		}
+	}
+	return nil
 }
 
 // routingWire is the on-disk shape of the top-level `routing` section.

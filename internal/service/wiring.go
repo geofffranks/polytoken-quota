@@ -73,8 +73,8 @@ type StagingStager struct {
 }
 
 // Stage delegates to staging.Builder.Build.
-func (s StagingStager) Stage(ctx context.Context, res target.Resolved, plan reconcile.Plan, globalPlan *reconcile.Plan) (staging.Candidate, error) {
-	return s.Builder.Build(ctx, res, plan, globalPlan)
+func (s StagingStager) Stage(ctx context.Context, res target.Resolved, plan reconcile.Plan) (staging.Candidate, error) {
+	return s.Builder.Build(ctx, res, plan)
 }
 
 // ValidateRunner adapts validate.Runner to the Validator interface.
@@ -91,27 +91,16 @@ func (v ValidateRunner) Validate(ctx context.Context, c staging.Candidate, timeo
 	return v.Runner.Validate(ctx, c.WithoutCleanup(), timeout)
 }
 
-// realTargetRegistry is the production TargetRegistry: it resolves the global
-// and registered project targets from the desired policy, canonicalizing roots
-// and validating definition containment.
+// realTargetRegistry resolves the global target and canonicalizes its root.
 type realTargetRegistry struct{}
 
-// ResolveTargets resolves the global target plus every registered project target.
+// ResolveTargets resolves the global target.
 func (realTargetRegistry) ResolveTargets(desired policy.Desired) ([]RegisteredTarget, error) {
-	out := make([]RegisteredTarget, 0, 1+len(desired.Projects))
 	res, err := target.Resolve(desired.Global)
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, RegisteredTarget{Policy: desired.Global, Resolved: res})
-	for i := range desired.Projects {
-		res, err := target.Resolve(desired.Projects[i])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, RegisteredTarget{Policy: desired.Projects[i], Resolved: res})
-	}
-	return out, nil
+	return []RegisteredTarget{{Policy: desired.Global, Resolved: res}}, nil
 }
 
 // NewTargetRegistry returns the production TargetRegistry.

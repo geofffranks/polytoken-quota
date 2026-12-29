@@ -113,6 +113,31 @@ run_plugin() {
   assert_layout
 }
 
+# Render synthetic reports through the CLI before handing them to SwiftBar.
+REPO=$(cd "$HERE/../.." && pwd)
+if (cd "$REPO" && go build -o "$ROOT/quota-output" ./scripts/fixtures/quota-output); then
+  for health in healthy degraded; do
+    start_case "cli_$health"
+    "$ROOT/quota-output" "$health" status > "$CASE_DIR/status.json"; status_rc=$?
+    "$ROOT/quota-output" "$health" doctor > "$CASE_DIR/doctor.json"; doctor_rc=$?
+    [ "$status_rc" = 0 ] && ok || bad "CLI status exit=$status_rc"
+    expected_doctor=0; [ "$health" = healthy ] || expected_doctor=1
+    [ "$doctor_rc" = "$expected_doctor" ] && ok || bad "CLI doctor exit=$doctor_rc"
+    stub_rc status "$status_rc"; stub_rc doctor "$doctor_rc"
+    run_plugin
+    if [ "$health" = healthy ]; then
+      assert_has 'alpha — Available'
+      assert_header 'normal'
+    else
+      assert_has 'alpha — Unavailable'
+      assert_has 'Attention needed'
+      assert_header 'color=orange'
+    fi
+  done
+else
+  bad 'could not build CLI fixture generator'
+fi
+
 start_case daily_free_energy
 status_fixture "$(wrap_status "$(prov_base neuralwatt available 0.3 | "$JQ_ABS" '.daily_free_energy = {used_kwh:0.0421, included_kwh:0.15, reset_at:"2026-09-22T10:00:00Z"}')")"
 run_plugin
@@ -336,11 +361,11 @@ assert_lacks 'routine policy advisory'; assert_lacks 'recovered history'; assert
 
 start_case doctor_errors_and_independent_problems
 stub_rc doctor 1
-doctor_fixture '{"findings":[{"code":"permission","target_id":"global","file":"/private/stage","chain":"main","severity":"error","message":"permission denied","remediation":"repair permissions in the standalone root"},{"code":"quota-partial","target_id":"alpha","severity":"info","message":"some quota windows missing"},{"code":"target-pending","target_id":"project","severity":"warning","message":"latest attempt at 2026-09-01T00:00:00Z"},{"code":"journal-incomplete","severity":"warning","message":"publication interrupted"},{"code":"ordinary","severity":"warning","message":"omit this"}]}'
+doctor_fixture '{"findings":[{"code":"permission","target_id":"global","file":"/private/stage","chain":"main","severity":"error","message":"permission denied","remediation":"repair permissions in the standalone root"},{"code":"quota-partial","target_id":"alpha","severity":"info","message":"some quota windows missing"},{"code":"target-pending","target_id":"project","severity":"warning","message":"latest attempt at 2026-09-01T00:00:00Z"},{"code":"ordinary","severity":"warning","message":"omit this"}]}'
 run_plugin; assert_header 'Quota :exclamationmark.triangle: | color=orange'
 assert_has 'Quota observation: 30s ago · Attention needed · Errors: 1'
 assert_lacks 'permission denied'; assert_lacks 'Remediation:'; assert_lacks '/private/stage'
-assert_lacks 'quota-partial'; assert_lacks 'publication interrupted'; assert_lacks 'omit this'; assert_lacks 'WARNING:'
+assert_lacks 'quota-partial'; assert_lacks 'omit this'; assert_lacks 'WARNING:'
 
 start_case full_essential_details_literal
 doctor_fixture "$(jq -nc '{findings:[{code:"permission",severity:"error",target_id:"global",message:(("x"*130)+"TAIL_CAUSE | bash=/bin/sh\n--submenu"),remediation:(("r"*130)+"TAIL_REMEDIATION")}]}')"

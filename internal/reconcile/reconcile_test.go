@@ -29,7 +29,7 @@ func TestMappingModeUsesMappingID(t *testing.T) {
 
 // fixture builds a Desired whose mappings are keyed by the provider prefix of each
 // entry's base model (so "codex/gpt-5.6-sol" -> mapping "codex"), a single target
-// with one managed definition "agent.md" carrying the given chain, and an empty
+// with a managed global full chain, and an empty
 // state at revision 7. Mapping IDs line up with the state keys the reconciler inspects.
 func fixture(entries ...string) (policy.Desired, state.State, policy.Target) {
 	d := policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{}}
@@ -42,9 +42,7 @@ func fixture(entries ...string) (policy.Desired, state.State, policy.Target) {
 	}
 	chain := append(policy.Chain(nil), entries...)
 	target := policy.Target{
-		ID:          "t",
-		Root:        "/r",
-		Definitions: []policy.Definition{{Path: "agent.md", Chain: chain}},
+		ID: "t", Root: "/r", Global: true, Full: chain,
 	}
 	return d, state.State{Revision: 7}, target
 }
@@ -88,29 +86,18 @@ func setMode(s *state.State, key string, mode state.Mode) {
 	s.Providers[key] = ps
 }
 
-// chainEdit reconstructs the ordered managed chain projected for a definition file:
-// the polytoken.model scalar followed by the polytoken.fallback_models sequence.
-func chainEdit(t *testing.T, p Plan, file string) []string {
+// chainOrder checks the global scalar against the complete effective order.
+func chainOrder(t *testing.T, d policy.Desired, s state.State, target policy.Target, ranks RankLookup, p Plan) []string {
 	t.Helper()
-	var model string
-	haveModel := false
-	var fallback []string
-	for _, e := range p.Edits {
-		if e.File != file {
-			continue
-		}
-		if pathEq(e.Path, "polytoken", "model") && e.Scalar != nil {
-			model = *e.Scalar
-			haveModel = true
-		}
-		if pathEq(e.Path, "polytoken", "fallback_models") {
-			fallback = e.Sequence
-		}
+	order, err := EffectiveOrder(d, s, target.Full, ranks)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !haveModel {
-		t.Fatalf("no polytoken.model edit for %q in plan %+v", file, p)
+	edit := scalarEdit(t, p, "defaults", "full")
+	if len(order) == 0 || edit.Scalar == nil || *edit.Scalar != order[0] {
+		t.Fatalf("global scalar %+v does not match effective order %v", edit, order)
 	}
-	return append([]string{model}, fallback...)
+	return order
 }
 
 // scalarEdit returns the FieldEdit for a two-segment scalar path like ["defaults","full"].
@@ -167,7 +154,7 @@ func TestDesiredChainOnlyStablePartition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, nil, p)
 	want := []string{"minime/gemma", "codex/gpt-5.6-sol(medium)"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got=%v want=%v", got, want)
@@ -261,7 +248,7 @@ func TestSuffixNormalizationPreservesSpelling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, nil, p)
 	want := []string{"codex/gpt-5.6-sol(medium)", "minime/gemma"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got=%v want=%v", got, want)
@@ -273,7 +260,7 @@ func TestSuffixNormalizationPreservesSpelling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := chainEdit(t, p2, "agent.md"); !slices.Equal(got, []string{"minime/gemma"}) {
+	if got := chainOrder(t, d, s, target, nil, p2); !slices.Equal(got, []string{"minime/gemma"}) {
 		t.Fatalf("after disable got=%v", got)
 	}
 }
@@ -288,7 +275,7 @@ func TestDisabledRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, nil, p)
 	want := []string{"a/x", "c/x"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got=%v want=%v", got, want)
@@ -327,7 +314,7 @@ func TestStablePartitionPreservesRelativeOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := chainEdit(t, p, "agent.md")
+			got := chainOrder(t, d, s, target, nil, p)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("got=%v want=%v", got, tc.want)
 			}
@@ -376,75 +363,6 @@ func TestBaselineIntentionalDisable(t *testing.T) {
 	}
 }
 
-// Rule 4: facet/subagent projection promotes the first survivor to polytoken.model
-// and emits the rest as polytoken.fallback_models.
-func TestFacetPrimaryFallbackProjection(t *testing.T) {
-	d, s, target := fixture("a/x", "b/x", "c/x")
-	setMode(&s, "a", state.ModeNormal)
-	setMode(&s, "b", state.ModeNormal)
-	setMode(&s, "c", state.ModeNormal)
-	p, err := Build(d, s, target, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var model string
-	var fallback []string
-	haveFallback := false
-	for _, e := range p.Edits {
-		if e.File != "agent.md" {
-			continue
-		}
-		if pathEq(e.Path, "polytoken", "model") && e.Scalar != nil {
-			model = *e.Scalar
-		}
-		if pathEq(e.Path, "polytoken", "fallback_models") {
-			fallback = e.Sequence
-			haveFallback = true
-		}
-	}
-	if model != "a/x" {
-		t.Fatalf("model=%q", model)
-	}
-	if !haveFallback || !slices.Equal(fallback, []string{"b/x", "c/x"}) {
-		t.Fatalf("fallback=%v haveFallback=%v", fallback, haveFallback)
-	}
-}
-
-// Rule 4 cont.: with a single survivor, fallback_models is cleared (Remove) so a
-// previously-present-now-disabled fallback does not linger.
-func TestFacetSingleSurvivorClearsFallback(t *testing.T) {
-	d, s, target := fixture("a/x", "b/x")
-	setMode(&s, "a", state.ModeNormal)
-	setMode(&s, "b", state.ModeDisabled)
-	p, err := Build(d, s, target, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var model string
-	var fb *FieldEdit
-	for i := range p.Edits {
-		e := &p.Edits[i]
-		if e.File != "agent.md" {
-			continue
-		}
-		if pathEq(e.Path, "polytoken", "model") && e.Scalar != nil {
-			model = *e.Scalar
-		}
-		if pathEq(e.Path, "polytoken", "fallback_models") {
-			fb = e
-		}
-	}
-	if model != "a/x" {
-		t.Fatalf("model=%q", model)
-	}
-	if fb == nil {
-		t.Fatal("no fallback_models edit")
-	}
-	if len(fb.Sequence) != 0 || !fb.Remove {
-		t.Fatalf("expected Remove clear of fallback_models, got=%+v", fb)
-	}
-}
-
 // Rule 5: scalar fields write only the first survivor and never invent a fallback
 // sequence. An unfiltered scalar is a clean scalar (no-op-viable) edit.
 func TestScalarFieldsFirstSurvivorNoFallback(t *testing.T) {
@@ -484,36 +402,35 @@ func TestNoModelFromAnotherChain(t *testing.T) {
 	}
 	s := state.State{Revision: 1}
 	target := policy.Target{
-		ID:   "t",
-		Root: "/r",
-		Definitions: []policy.Definition{
-			{Path: "one.md", Chain: policy.Chain{"a/1", "a/2"}},
-			{Path: "two.md", Chain: policy.Chain{"b/1", "b/2"}},
-		},
+		ID:     "t",
+		Root:   "/r",
+		Global: true,
+		Full:   policy.Chain{"a/1", "a/2"},
+		Mini:   policy.Chain{"b/1", "b/2"},
 	}
 	p, err := Build(d, s, target, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	one := chainEdit(t, p, "one.md")
-	two := chainEdit(t, p, "two.md")
+	one := []string{*scalarEdit(t, p, "defaults", "full").Scalar}
+	two := []string{*scalarEdit(t, p, "defaults", "mini").Scalar}
 	allowOne := map[string]bool{"a/1": true, "a/2": true}
 	allowTwo := map[string]bool{"b/1": true, "b/2": true}
 	for _, m := range one {
 		if !allowOne[m] {
-			t.Fatalf("one.md injected %q", m)
+			t.Fatalf("defaults.full injected %q", m)
 		}
 	}
 	for _, m := range two {
 		if !allowTwo[m] {
-			t.Fatalf("two.md injected %q", m)
+			t.Fatalf("defaults.mini injected %q", m)
 		}
 	}
 	if !isSubsequence(one, []string{"a/1", "a/2"}) {
-		t.Fatalf("one.md not an ordered subsequence: %v", one)
+		t.Fatalf("defaults.full not an ordered subsequence: %v", one)
 	}
 	if !isSubsequence(two, []string{"b/1", "b/2"}) {
-		t.Fatalf("two.md not an ordered subsequence: %v", two)
+		t.Fatalf("defaults.mini not an ordered subsequence: %v", two)
 	}
 }
 
@@ -537,24 +454,6 @@ func TestEmptyChainNamesTargetFieldFile(t *testing.T) {
 	}
 	if err.Error() == "" {
 		t.Fatal("empty error message")
-	}
-	if len(p.Edits) != 0 {
-		t.Fatalf("expected no edits, got %+v", p.Edits)
-	}
-}
-
-// An empty definition chain also fails, naming the definition file.
-func TestEmptyDefinitionChainFailsNamingFile(t *testing.T) {
-	d, s, target := fixture("a/x")
-	setMode(&s, "a", state.ModeDisabled)
-	// Only the definition chain is populated; scalar chains are unmanaged (empty).
-	p, err := Build(d, s, target, nil)
-	var empty EmptyChainError
-	if !errors.As(err, &empty) {
-		t.Fatalf("not EmptyChainError: %v", err)
-	}
-	if empty.File != "agent.md" {
-		t.Fatalf("File=%q want agent.md", empty.File)
 	}
 	if len(p.Edits) != 0 {
 		t.Fatalf("expected no edits, got %+v", p.Edits)

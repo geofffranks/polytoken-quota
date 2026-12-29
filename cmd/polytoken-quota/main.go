@@ -46,20 +46,13 @@ func printVersionIfRequested(args []string, output io.Writer) bool {
 // Polytoken configuration directory defaults to $HOME/.config/polytoken and is
 // overridable via POLYTOKEN_CONFIG_DIR.
 type config struct {
-	Home         string // utility root for state/lock/journal/backups/staging
+	Home         string // utility root for state, lock and staging
 	DesiredPath  string // desired.yaml
 	StatePath    string // state.json
 	LockPath     string // advisory apply lock
-	JournalPath  string // write-ahead journal
-	BackupsRoot  string // bounded backup store
 	StagingRoot  string // parent of transient staging roots
 	GlobalDir    string // canonical global Polytoken configuration dir
 	PolytokenBin string // Polytoken executable for validation
-	// BackupCount is the pre-policy constructor placeholder for the backup
-	// store's retention limit. The Coordinator overwrites it from the loaded
-	// operational.backup_count (default 1) before every locked apply, so this
-	// value never governs a real apply.
-	BackupCount  int
 	Retention    time.Duration
 	LockWait     time.Duration
 	ValidateWait time.Duration
@@ -109,14 +102,9 @@ func resolveConfig() (config, error) {
 		DesiredPath:  filepath.Join(home, "desired.yaml"),
 		StatePath:    filepath.Join(home, "state.json"),
 		LockPath:     filepath.Join(home, "lock", "apply.lock"),
-		JournalPath:  filepath.Join(home, "journal", "apply.json"),
-		BackupsRoot:  filepath.Join(home, "backups"),
 		StagingRoot:  filepath.Join(home, "stage"),
 		GlobalDir:    globalDir,
 		PolytokenBin: bin,
-		// Placeholder only: the Coordinator applies the policy-loaded
-		// operational.backup_count to the publisher before every apply.
-		BackupCount:  1,
 		Retention:    7 * 24 * time.Hour,
 		LockWait:     10 * time.Second,
 		ValidateWait: 30 * time.Second,
@@ -246,8 +234,6 @@ func newCoordinator(cfg config) *service.Coordinator {
 	pub := publish.Publisher{
 		Locker:      publish.NewFileLock(cfg.LockPath),
 		State:       store,
-		JournalPath: cfg.JournalPath,
-		Backups:     publish.BackupStore{Root: cfg.BackupsRoot, Limit: cfg.BackupCount},
 		ManagedRoot: cfg.GlobalDir,
 	}
 
@@ -266,14 +252,7 @@ func newCoordinator(cfg config) *service.Coordinator {
 	loader := service.FilePolicyLoader{Path: cfg.DesiredPath}
 	registry := service.NewTargetRegistry()
 
-	// Pointer form is load-bearing: SetBackupLimit has a pointer receiver, so
-	// the Coordinator can retarget backup retention from the loaded policy
-	// only when the Publisher interface holds the adapter by pointer. This
-	// compile-time assertion fails on a value-form regression, which would
-	// otherwise build and silently stop applying operational.backup_count
-	// (review finding F-1, retention-impl-review).
 	adapter := &service.PublisherAdapter{Publisher: pub}
-	var _ service.BackupLimitSetter = adapter
 
 	return &service.Coordinator{
 		Lock:         publish.NewFileLock(cfg.LockPath),
@@ -287,8 +266,6 @@ func newCoordinator(cfg config) *service.Coordinator {
 		Publish:      adapter,
 		Sources:      policy.FilesystemSourceReader{GlobalDir: cfg.GlobalDir, DesiredPath: cfg.DesiredPath},
 		QuotaPoller:  service.NewQuotaPoller(),
-		JournalPath:  cfg.JournalPath,
-		BackupsPath:  cfg.BackupsRoot,
 	}
 }
 

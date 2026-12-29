@@ -1,6 +1,6 @@
 package service
 
-// Provider-only reconcile and recovery (approved plan task 4).
+// Provider-only reconciliation.
 //
 // A provider-only policy maps each enrolled provider's independent quota
 // observation to an `enabled` action on the registered GLOBAL configuration
@@ -17,21 +17,19 @@ package service
 // input snapshots are re-verified immediately before publication. Whether a
 // provider may be gated off is the signal/durable gate's decision alone: the
 // real Polytoken binary is the validator of the composed configuration, and a
-// rejected validation retains the stale active selection. Publication is exactly
-// one global journal transaction whose Next state carries the intended
-// provider-ownership snapshot, so roll-forward adopts claims atomically with
-// the live bytes they describe.
+// rejected validation retains the stale active selection. Publication replaces
+// one global file and saves the intended provider-ownership state; ownership
+// claims may be saved before the replacement to preserve them across failures.
 //
-// On refusal (staging/validation failure, snapshot change, publish error) no
-// file is edited, no notice is published, the target outcome records a
-// sanitized pending reason, and quota observations/history stay independent of
-// the failed edit. New ownership claims never persist without the bytes that
-// back them: only refreshed conflict markers persist on a refusal.
+// On refusal the target outcome records a sanitized pending reason. A publish
+// error can occur after the file replacement, so the live file and persisted
+// ownership state depend on the point of failure.
 //
 // This path runs entirely under the coordinator's transaction lock.
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -71,7 +69,7 @@ type providerGatePlan struct {
 	// providers.<id>.enabled only.
 	Edits []reconcile.FieldEdit
 	// PublishedOwnership is the full intended ownership map carried by the
-	// journal transaction when the gate publishes: observed records plus new
+	// transaction when the gate publishes: observed records plus new
 	// claims, releases, and refreshed conflict markers.
 	PublishedOwnership map[string]state.ProviderOwnership
 	// RefusalOwnership is the ownership map persisted when the gate refuses to
@@ -168,8 +166,7 @@ func (c *Coordinator) transactProviderGateReconcile(ctx context.Context, observe
 
 // runProviderGate derives the gating plan from the observed state and the live
 // global config, evaluates the combined changes safely, and — when publish is
-// true and every gate passes — commits the single global journal transaction
-// carrying the next ownership state. It never acquires the lock and never
+// true and every gate passes — publishes the global config and ownership state. It never acquires the lock and never
 // saves state: the caller owns both.
 func (c *Coordinator) runProviderGate(ctx context.Context, desired policy.Desired, observed state.State, targets []RegisteredTarget, revision uint64, publish, keepStaging, verbose bool) (res providerGateResult) {
 	res = providerGateResult{Plan: providerGatePlan{
@@ -186,25 +183,17 @@ func (c *Coordinator) runProviderGate(ctx context.Context, desired policy.Desire
 	}
 
 	c.step("read-sources")
-	// Snapshot every registered root's managed sources for the publish-time
-	// input recheck, and read the global config bytes the gate plans against.
-	var snapshots []ProviderSourceSnapshot
-	var globalConfig []byte
-	for i, rt := range targets {
-		if i == 0 {
-			cfg, readErr := os.ReadFile(filepath.Join(rt.Resolved.CanonicalRoot, "config.yaml"))
-			if readErr != nil {
-				globalPending("stage", fmt.Errorf("service: read registered root %s: %w", sanitizeFailure(rt.Resolved.ID), readErr))
-				return res
-			}
-			globalConfig = cfg
-		}
-		grown, snapErr := appendProviderSnapshotsValue(snapshots, rt.Resolved.ID, rt.Resolved.CanonicalRoot)
-		if snapErr != nil {
-			globalPending("stage", snapErr)
-			return res
-		}
-		snapshots = grown
+	// Snapshot all global validation inputs and read the config used for planning.
+	rt := targets[0]
+	globalConfig, readErr := os.ReadFile(filepath.Join(rt.Resolved.CanonicalRoot, "config.yaml"))
+	if readErr != nil {
+		globalPending("stage", fmt.Errorf("service: read registered root %s: %w", sanitizeFailure(rt.Resolved.ID), readErr))
+		return res
+	}
+	snapshots, snapErr := appendProviderSnapshotsValue(nil, rt.Resolved.ID, rt.Resolved.CanonicalRoot)
+	if snapErr != nil {
+		globalPending("stage", snapErr)
+		return res
 	}
 
 	c.step("signal-verdicts")
@@ -246,6 +235,11 @@ func (c *Coordinator) runProviderGate(ctx context.Context, desired policy.Desire
 		return res
 	}
 	defer func() { _ = candidate.Cleanup() }()
+	if candidate.SourceConfigHash != sha256.Sum256(globalConfig) {
+		res.Refusal = &providerGateRefusal{Stage: "stage", Err: errors.New("global config changed during staging")}
+		res.Outcomes = providerGateRefusalOutcomes(targets, res.Refusal, revision)
+		return res
+	}
 
 	global := targets[0]
 	txPlan := reconcile.Plan{TargetID: targetID(global), Revision: revision, Edits: plan.Edits, ProviderOnly: true}
@@ -264,7 +258,9 @@ func (c *Coordinator) runProviderGate(ctx context.Context, desired policy.Desire
 	}
 
 	c.step("publish-provider-gate")
-	if err := c.publishProviderGate(ctx, desired, observed, global, plan, txPlan, revision, candidate); err != nil {
+	saved, err := c.publishProviderGate(ctx, desired, observed, global, plan, txPlan, revision, candidate, globalConfig)
+	if err != nil {
+		res.Plan.RefusalOwnership = state.CloneProviderOwnership(saved.ProviderOwnership)
 		res.Refusal = &providerGateRefusal{Stage: "publish", Err: err}
 		res.Outcomes = providerGateRefusalOutcomes(targets, res.Refusal, revision)
 		return res
@@ -285,65 +281,33 @@ func appendProviderSnapshotsValue(snapshots []ProviderSourceSnapshot, id, root s
 	return holder.Snapshots, nil
 }
 
-// evaluateProviderGate runs the two write gates over the combined plan:
-// staged config-validate+doctor for the global root and every project root
-// with the composed global layer, and the input-snapshot recheck. On success
-// it returns the validated GLOBAL candidate (cleanup is the caller's
-// responsibility); on refusal the candidate is empty and every staged
-// artifact has been removed (except dry-run keep-staging retention, reported
-// in the refusal).
+// evaluateProviderGate validates the global candidate and rechecks the inputs.
+// On success the caller owns cleanup; on refusal only explicitly retained
+// diagnostic staging remains.
 func (c *Coordinator) evaluateProviderGate(ctx context.Context, desired policy.Desired, targets []RegisteredTarget, snapshots []ProviderSourceSnapshot, plan providerGatePlan, revision uint64, keepStaging bool) (staging.Candidate, *providerGateRefusal) {
-	// Gate 1: staged validation of the composed candidate on every registered
-	// root. The global candidate is kept alive for publication; every project
-	// candidate is cleaned after its validation. Plans carry ProviderOnly so
-	// staging publishes the raw global bytes plus the exact edits.
-	timeout := c.validationTimeout(desired)
-	globalPlan := reconcile.Plan{TargetID: targetID(targets[0]), Revision: revision, Edits: plan.Edits, ProviderOnly: true}
-	var globalCandidate staging.Candidate
-	for i, rt := range targets {
-		p := reconcile.Plan{TargetID: targetID(rt), Revision: revision, ProviderOnly: true}
-		var projectGlobal *reconcile.Plan
-		if i == 0 {
-			p = globalPlan
-		} else {
-			projectGlobal = &globalPlan
+	rt := targets[0]
+	globalPlan := reconcile.Plan{TargetID: targetID(rt), Revision: revision, Edits: plan.Edits, ProviderOnly: true}
+	globalCandidate, stageErr := c.Stage.Stage(ctx, rt.Resolved, globalPlan)
+	if stageErr != nil {
+		return staging.Candidate{}, &providerGateRefusal{Stage: "stage", TargetID: targetID(rt), Err: fmt.Errorf("service: stage provider gate target %s: %w", sanitizeFailure(targetID(rt)), stageErr)}
+	}
+	validation := c.Validate.Validate(ctx, globalCandidate, c.validationTimeout(desired))
+	if !validation.StartupValid {
+		reason := fmt.Errorf("service: staged validation refused provider gating for target %s", sanitizeFailure(targetID(rt)))
+		if validation.Error != nil {
+			reason = fmt.Errorf("service: staged validation refused provider gating for target %s at %s: %s", sanitizeFailure(targetID(rt)), validation.Error.Stage, sanitizeFailure(validation.Error.Summary))
 		}
-		candidate, stageErr := c.Stage.Stage(ctx, rt.Resolved, p, projectGlobal)
-		if stageErr != nil {
-			if globalCandidate.Root != "" {
-				_ = globalCandidate.Cleanup()
-			}
-			return staging.Candidate{}, &providerGateRefusal{Stage: "stage", TargetID: targetID(rt), Err: fmt.Errorf("service: stage provider gate target %s: %w", sanitizeFailure(targetID(rt)), stageErr)}
-		}
-		if i == 0 {
-			globalCandidate = candidate
-		}
-		validation := c.Validate.Validate(ctx, candidate, timeout)
-		if !validation.StartupValid {
-			reason := fmt.Errorf("service: staged validation refused provider gating for target %s", sanitizeFailure(targetID(rt)))
-			if validation.Error != nil {
-				// Mirror pendingValidate: the sanitized CommandError summary
-				// is the operator's "why" — stage alone is not diagnosable.
-				reason = fmt.Errorf("service: staged validation refused provider gating for target %s at %s: %s", sanitizeFailure(targetID(rt)), validation.Error.Stage, sanitizeFailure(validation.Error.Summary))
-			}
-			retained := map[string]string{}
-			if keepStaging {
-				if retainedRoot, retainErr := candidate.Retain(); retainErr == nil {
-					retained[targetID(rt)] = retainedRoot
-				} else {
-					retained[targetID(rt)] = candidate.Root
-				}
+		retained := map[string]string{}
+		if keepStaging {
+			if retainedRoot, retainErr := globalCandidate.Retain(); retainErr == nil {
+				retained[targetID(rt)] = retainedRoot
 			} else {
-				_ = candidate.Cleanup()
+				retained[targetID(rt)] = globalCandidate.Root
 			}
-			if globalCandidate.Root != "" && globalCandidate.Root != candidate.Root {
-				_ = globalCandidate.Cleanup()
-			}
-			return staging.Candidate{}, &providerGateRefusal{Stage: "validate", TargetID: targetID(rt), Err: reason, Retained: retained}
+		} else {
+			_ = globalCandidate.Cleanup()
 		}
-		if i > 0 {
-			_ = candidate.Cleanup()
-		}
+		return staging.Candidate{}, &providerGateRefusal{Stage: "validate", TargetID: targetID(rt), Err: reason, Retained: retained}
 	}
 
 	// Gate 2: the assessed input must still be the live input immediately
@@ -355,41 +319,25 @@ func (c *Coordinator) evaluateProviderGate(ctx context.Context, desired policy.D
 	return globalCandidate, nil
 }
 
-// publishProviderGate commits the single global journal transaction. The
-// transaction's Next state carries the intended ownership snapshot so journal
-// roll-forward adopts claims atomically with the live bytes they describe.
-// Project roots are never published: their files carry no quota-owned fields.
-func (c *Coordinator) publishProviderGate(ctx context.Context, desired policy.Desired, observed state.State, global RegisteredTarget, plan providerGatePlan, txPlan reconcile.Plan, revision uint64, candidate staging.Candidate) error {
-	stagedDir := candidate.PublishDir
-	if stagedDir == "" {
-		stagedDir = candidate.ConfigDir
-	}
-	var prep *PrepareResult
-	if p, err := BuildPrepareResult(targetID(global), txPlan, global.Resolved.CanonicalRoot, stagedDir); err == nil {
-		prep = &p
-	}
+// publishProviderGate publishes the global configuration and its ownership state.
+func (c *Coordinator) publishProviderGate(ctx context.Context, desired policy.Desired, observed state.State, global RegisteredTarget, plan providerGatePlan, txPlan reconcile.Plan, revision uint64, candidate staging.Candidate, original []byte) (state.State, error) {
 	next := observed
 	next.Revision = revision
 	next.ProviderOwnership = plan.PublishedOwnership
-	// The provider edit and its unpublished notice debt are one journaled
-	// outcome. Recovery must not roll forward bytes without also preserving
-	// the notice state when the caller's subsequent state save fails.
+	// Record notice debt alongside the intended provider state.
 	next.PendingProviderNotice = reconcileProviderNoticeDebt(
 		observed.PendingProviderNotice, plan.Enabled, revision, providerPlanNoticeEdits(plan),
 	)
-	tx, err := c.buildTransaction(observed, next, global, txPlan, candidate, prep)
-	tx.ProviderNoticeSet = true
-	tx.ProviderNotice = next.PendingProviderNotice
+	tx, err := c.buildTransaction(observed, next, global, txPlan, candidate, sha256.Sum256(original))
 	if err != nil {
-		return fmt.Errorf("service: prepare provider gate publication: %w", err)
+		return observed, fmt.Errorf("service: prepare provider gate publication: %w", err)
 	}
-	// ApplyUnderLock: the Coordinator already holds the transaction lock; the
-	// publisher must NOT re-acquire it (flock LOCK_EX is not re-entrant).
-	c.applyBackupRetention(desired.Operational.BackupCount)
-	if _, err := c.Publish.ApplyUnderLock(ctx, tx); err != nil {
-		return fmt.Errorf("service: publish provider gate: %w", err)
+	// The coordinator holds the lock throughout publication.
+	saved, err := c.Publish.ApplyUnderLock(ctx, tx)
+	if err != nil {
+		return saved, fmt.Errorf("service: publish provider gate: %w", err)
 	}
-	return nil
+	return saved, nil
 }
 
 // planProviderGate derives the per-provider actions from the enrolled set, the

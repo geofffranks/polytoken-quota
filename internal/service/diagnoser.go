@@ -8,7 +8,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/notice"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
 	"github.com/geofffranks/polytoken-quota/internal/state"
-	"github.com/geofffranks/polytoken-quota/internal/target"
 )
 
 // Diagnoser performs the read-only diagnostic operations surfaced by the CLI.
@@ -88,30 +86,27 @@ func (c *Coordinator) Doctor(ctx context.Context, _ bool) doctor.Report {
 		Observed:         snapshot.ObservedState(),
 		DesiredRaw:       snapshot.DesiredRaw(),
 		DesiredProviders: desiredProviderIDs(snapshot),
+		GlobalTargetID:   snapshot.DesiredPolicy().Global.ID,
 		Now:              func() time.Time { return asOf },
 	}
 
 	// Configuration findings come from the preloaded snapshot's captured load
-	// errors — no duplicate LoadPolicy or ResolveTargets. Publication uses the
-	// JournalPath directly.
+	// errors — no duplicate LoadPolicy or ResolveTargets.
 	deps.Policy = &preloadedPolicyInspector{snapshot: snapshot}
 	deps.Targets = &preloadedTargetInspector{snapshot: snapshot}
-	deps.Publisher = PublishDoctorInspector{JournalPath: c.JournalPath}
 
 	// Build quota probes from the preloaded snapshot data + evidence gate.
 	var evidence *quota.EvidenceRegistry
 	if provider, ok := c.QuotaPoller.(quotaEvidenceProvider); ok {
 		evidence = provider.EvidenceRegistry()
 	}
-	probes, reconcilePending := buildDoctorQuotaProbes(doctorQuotaInputs{
-		observed:    snapshot.ObservedState(),
-		desired:     snapshot.DesiredPolicy(),
-		now:         asOf,
-		evidence:    evidence,
-		journalPath: c.JournalPath,
+	probes := buildDoctorQuotaProbes(doctorQuotaInputs{
+		observed: snapshot.ObservedState(),
+		desired:  snapshot.DesiredPolicy(),
+		now:      asOf,
+		evidence: evidence,
 	})
 	deps.QuotaProbes = probes
-	deps.ReconcilePending = reconcilePending
 
 	report := doctor.Run(ctx, deps)
 	report.AsOf = asOf
@@ -207,13 +202,10 @@ func (p *preloadedTargetInspector) Findings(context.Context) []doctor.Finding {
 	}
 	err := p.snapshot.ResolveError()
 	code := "target-unresolvable"
-	if errors.Is(err, target.ErrSymlinkManagedFile) {
-		code = "definition-symlink"
-	}
 	return []doctor.Finding{{
 		Code:        code,
 		Message:     fmt.Sprintf("registered target resolution failed: %s", quota.SanitizeText(err.Error())),
-		Remediation: "fix the registered root/definition paths in desired.yaml (symlinked managed files are rejected)",
+		Remediation: "fix the global root in desired.yaml",
 		Severity:    doctor.Error,
 	}}
 }

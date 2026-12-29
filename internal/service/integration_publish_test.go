@@ -18,7 +18,7 @@ package service
 // state store, real target registry, real reconcile.Builder, real staging
 // Builder, real validate Runner backed by a fake CommandRunner that always
 // succeeds) to the REAL Publisher via the PublisherAdapter, then drives a
-// reconcile through the full path: load state → recover → render → stage →
+// reconcile through the full path: load state → render → stage →
 // validate → publish (with real hash computation) → commit state. It asserts at
 // least one target successfully publishes (live files are
 // written with the reconciled content, the state revision advances, and no
@@ -69,8 +69,6 @@ func TestCoordinatorPublisherIntegrationPublishesRealTarget(t *testing.T) {
 	// --- durable utility paths ---
 	statePath := filepath.Join(root, "state.json")
 	lockPath := filepath.Join(root, "lock", "apply.lock")
-	journalPath := filepath.Join(root, "journal", "apply.json")
-	backupRoot := filepath.Join(root, "backups")
 	stageTmp := filepath.Join(root, "stage")
 
 	clock := func() time.Time { return time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC) }
@@ -92,10 +90,7 @@ func TestCoordinatorPublisherIntegrationPublishesRealTarget(t *testing.T) {
 	pub := publish.Publisher{
 		Locker:      publish.NewFileLock(lockPath),
 		State:       store,
-		JournalPath: journalPath,
-		Backups:     publish.BackupStore{Root: backupRoot, Limit: 3},
 		ManagedRoot: sourceDir,
-		Clock:       clock,
 	}
 	builder := staging.Builder{
 		TempRoot: stageTmp,
@@ -119,10 +114,7 @@ func TestCoordinatorPublisherIntegrationPublishesRealTarget(t *testing.T) {
 			ID:     "global",
 			Root:   sourceDir,
 			Global: true,
-			Definitions: []policy.Definition{{
-				Path:  filepath.Join("subagents", "agent.md"),
-				Chain: policy.Chain{"codex/gpt", "zai/glm"},
-			}},
+			Full:   policy.Chain{"codex/gpt", "zai/glm"},
 		},
 	}
 
@@ -163,12 +155,16 @@ func TestCoordinatorPublisherIntegrationPublishesRealTarget(t *testing.T) {
 
 	// The live managed file must have been rewritten by the real Publisher with
 	// the reconciled content (zai/glm promoted ahead of the degraded codex/gpt).
-	liveAfter, err := os.ReadFile(agentPath)
+	liveAfter, err := os.ReadFile(filepath.Join(sourceDir, "config.yaml"))
 	if err != nil {
 		t.Fatalf("read live agent: %v", err)
 	}
-	if !strings.Contains(string(liveAfter), "zai/glm") {
+	if !strings.Contains(string(liveAfter), "full: zai/glm") {
 		t.Fatalf("live file not published with reconciled content (C1):\n%s", liveAfter)
+	}
+	agentAfter, err := os.ReadFile(agentPath)
+	if err != nil || string(agentAfter) != "---\npolytoken:\n  model: codex/gpt\n---\nbody\n" {
+		t.Fatalf("definition changed: %q, %v", agentAfter, err)
 	}
 
 	// The committed state on disk must carry the advanced revision.
@@ -186,6 +182,29 @@ func TestCoordinatorPublisherIntegrationPublishesRealTarget(t *testing.T) {
 	}
 	if ts.AppliedRevision != 2 || ts.Pending != nil {
 		t.Fatalf("global target not applied: %+v", ts)
+	}
+}
+
+func TestLegacyReconcilePreservesIndependentEditDuringValidation(t *testing.T) {
+	root := t.TempDir()
+	global := filepath.Join(root, "global")
+	path := filepath.Join(global, "config.yaml")
+	original := "providers:\n  codex: {}\nmodels:\n  codex/gpt: {enabled: true}\ndefaults:\n  full: codex/gpt\n"
+	writeFile(t, path, original)
+	desired := policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
+		"codex": {Models: map[string]policy.ModelBaseline{"codex/gpt": {Enabled: true}}},
+	}, Global: policy.Target{ID: "global", Root: global, Global: true, Full: policy.Chain{"codex/gpt"}}}
+	coord := modelGroupsCoord(t, desired, global, filepath.Join(root, "utility"))
+	edited := original + "# independent edit\n"
+	runner := &toggleMutationRunner{onValidate: func() { writeFile(t, path, edited) }}
+	coord.Validate = ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: runner}}
+	out := coord.Reconcile(context.Background(), false, false, false)
+	if !out.Accepted || out.PendingCount() != 1 {
+		t.Fatalf("expected pending refusal: %+v", out)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != edited {
+		t.Fatalf("independent edit overwritten: %q, %v", got, err)
 	}
 }
 

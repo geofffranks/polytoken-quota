@@ -188,7 +188,7 @@ func mappingValue(m *yaml.Node, key string) (*yaml.Node, bool) {
 // Sanitization: provider identifiers pass through safeIdentifier (rejecting
 // non-identifier characters), and error/reason strings pass through
 // quota.SanitizeText a second time for defense in depth.
-func QuotaFindings(probes []QuotaProbe, reconcilePending bool, now time.Time) []Finding {
+func QuotaFindings(probes []QuotaProbe, now time.Time) []Finding {
 	var findings []Finding
 	for _, p := range probes {
 		clean := safeIdentifier(p.Provider)
@@ -269,13 +269,6 @@ func QuotaFindings(probes []QuotaProbe, reconcilePending bool, now time.Time) []
 				Remediation: "run `check` to retry; verify credentials and adapter contract",
 			})
 		}
-	}
-	if reconcilePending {
-		findings = append(findings, Finding{
-			Code:     "quota-reconcile-pending",
-			Severity: Warning,
-			Message:  "a quota-check reconcile was interrupted; recovery will complete on the next invocation.",
-		})
 	}
 	return findings
 }

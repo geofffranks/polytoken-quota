@@ -38,7 +38,7 @@ func pendingFor(t *testing.T, spy *coordinatorSpy, id string) *state.ApplyFailur
 }
 
 func TestStagePendingCarriesStagingRemediation(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Stage = failingStage{}
 	spy.Coordinator.Reconcile(context.Background(), false, false, false)
 	p := pendingFor(t, spy, "global")
@@ -58,7 +58,7 @@ func TestStagePendingCarriesStagingRemediation(t *testing.T) {
 }
 
 func TestRenderPendingCarriesGenericRemediation(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Builder = failingRender{}
 	spy.Coordinator.Reconcile(context.Background(), false, false, false)
 	p := pendingFor(t, spy, "global")
@@ -69,7 +69,7 @@ func TestRenderPendingCarriesGenericRemediation(t *testing.T) {
 }
 
 func TestPublishPendingCarriesGenericRemediation(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Publish = failingApply{inner: spy}
 	spy.Coordinator.Reconcile(context.Background(), false, false, false)
 	p := pendingFor(t, spy, "global")
@@ -110,7 +110,7 @@ func assertGenericRemediation(t *testing.T, remediation string) {
 // failingStage forces a stage-stage failure in the spy pipeline.
 type failingStage struct{}
 
-func (failingStage) Stage(context.Context, target.Resolved, reconcile.Plan, *reconcile.Plan) (staging.Candidate, error) {
+func (failingStage) Stage(context.Context, target.Resolved, reconcile.Plan) (staging.Candidate, error) {
 	return staging.Candidate{}, errors.New("synthetic stage failure: cannot write staged config")
 }
 
@@ -124,10 +124,6 @@ func (failingRender) Build(policy.Desired, state.State, policy.Target, reconcile
 // failingApply forces a publish-stage failure while delegating recovery to the
 // spy so the transaction still has observed state.
 type failingApply struct{ inner Publisher }
-
-func (f failingApply) Recover(ctx context.Context, prior state.State) (state.State, error) {
-	return f.inner.Recover(ctx, prior)
-}
 
 func (f failingApply) ApplyUnderLock(context.Context, publish.Transaction) (state.State, error) {
 	return state.State{}, errors.New("synthetic publish failure")

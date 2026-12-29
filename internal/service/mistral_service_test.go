@@ -133,7 +133,7 @@ func TestMistralDoctorSupportRequiresBothContracts(t *testing.T) {
 	observed := state.State{Providers: map[string]state.ProviderState{}}
 
 	build := func(reg *quota.EvidenceRegistry) doctor.QuotaProbe {
-		probes, _ := buildDoctorQuotaProbes(doctorQuotaInputs{
+		probes := buildDoctorQuotaProbes(doctorQuotaInputs{
 			observed: observed, desired: desired, now: now, evidence: reg,
 		})
 		if len(probes) != 1 {

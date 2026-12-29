@@ -1,16 +1,10 @@
 package reconcile
 
 // Curated deterministic cases for the reconcile property suite: fixed
-// combinations chosen to demonstrate each documented behavior class exactly
-// once in readable form — typed empty-chain errors (including the
-// discard-on-error and model-group skip interplay), unmanaged chains and
-// project scope, model-group skips alongside definition and models-block
-// edits, the sorted global models block honoring baseline and mode, preserved
-// duplicate occurrences, corrupt/sparse/manual observation classes, poll
-// snapshot boundaries, routing overlay slot invariants, and editor
-// convergence. Every case also compares the whole plan against the
-// independent model, so the focused assertions document intent while the
-// oracle guards exactness.
+// combinations covering typed errors, unmanaged global chains, model-group
+// skips, model baselines, duplicate occurrences, observation and snapshot
+// boundaries, routing overlay invariants, and editor convergence. Each plan
+// is also compared against the independent model.
 
 import (
 	"bytes"
@@ -62,35 +56,6 @@ func propFreshHalfSnapshot() *quota.QuotaSnapshot {
 		Windows: []quota.QuotaWindow{{Used: propFloat(50), Limit: propFloat(100)}}}
 }
 
-// propDefProjection extracts the polytoken.model scalar and the
-// fallback_models projection for one definition file.
-func propDefProjection(t *testing.T, plan Plan, file string) (string, []string, bool) {
-	t.Helper()
-	primary := ""
-	var fallback []string
-	has := false
-	for _, fe := range plan.Edits {
-		if fe.File != file || len(fe.Path) != 2 || fe.Path[0] != "polytoken" {
-			continue
-		}
-		switch fe.Path[1] {
-		case "model":
-			if fe.Scalar == nil {
-				t.Fatalf("definition %s: polytoken.model edit is not scalar", file)
-			}
-			primary = *fe.Scalar
-		case "fallback_models":
-			if fe.Remove {
-				has = false
-				fallback = nil
-			} else {
-				fallback, has = fe.Sequence, true
-			}
-		}
-	}
-	return primary, fallback, has
-}
-
 // propEnabledMap extracts the models-block enabled edits keyed by base.
 func propEnabledMap(t *testing.T, plan Plan) map[string]bool {
 	t.Helper()
@@ -114,7 +79,7 @@ func propMustBuild(t *testing.T, w propWorld) Plan {
 }
 
 // propCheckSurvival builds the single-provider world and asserts whether the
-// provider's model survives the chain (non-empty polytoken.model) and whether
+// provider's model survives the global chain and whether
 // its models-block flag matches: dead rows must fail with the typed
 // no-survivor error, an empty plan, and enabled=false.
 func propCheckSurvival(t *testing.T, w propWorld, alive bool) {
@@ -141,9 +106,8 @@ func propCheckSurvival(t *testing.T, w propWorld, alive bool) {
 	if !alive {
 		t.Fatalf("expected the typed no-survivor error, chain survived")
 	}
-	primary, _, _ := propDefProjection(t, plan, "agent.md")
-	if primary == "" {
-		t.Fatalf("expected a survivor, definition edit missing")
+	if primary := propScalarOf(t, plan, configFile, "defaults", "full"); primary != "p0/m" {
+		t.Fatalf("unexpected survivor: %q", primary)
 	}
 	if got := propEnabledMap(t, plan)["p0/m"]; got != alive {
 		t.Fatalf("models enabled = %t, want %t", got, alive)
@@ -155,9 +119,7 @@ func propCheckSurvival(t *testing.T, w propWorld, alive bool) {
 
 // TestReconcileTypedErrorDiscardsPlan pins: a no-survivor required chain
 // returns the typed error naming target, file, and field; the returned plan is
-// empty (no edits, no skipped entries — even skips accumulated before the
-// failure are discarded); and managed scalar fields are evaluated before
-// definitions, so the first failing tier field wins.
+// empty and the first failing global scalar field is named.
 func TestReconcileTypedErrorDiscardsPlan(t *testing.T) {
 	// A: scalar chain fails first and names the tier field.
 	w := propWorld{
@@ -176,9 +138,6 @@ func TestReconcileTypedErrorDiscardsPlan(t *testing.T) {
 			Full:       policy.Chain{"p0/m"},
 			Mini:       policy.Chain{"p0/m"},
 			Classifier: policy.Chain{"p0/m"},
-			Definitions: []policy.Definition{
-				{Path: "agent.md", Chain: policy.Chain{"p0/m"}},
-			},
 		},
 	}
 	plan, err := Build(w.desired, w.observed, w.target, nil)
@@ -194,25 +153,6 @@ func TestReconcileTypedErrorDiscardsPlan(t *testing.T) {
 		t.Fatalf("error plan is not the empty stamped plan: %+#v", plan)
 	}
 
-	// B: a modelgroup-stamped target accumulates skips, but a failing
-	// definition discards them and names the definition file/field.
-	wB := w
-	wB.target = policy.Target{
-		ID: "tgt-b", Root: "/synthetic/root", Global: true, UsesModelGroups: true,
-		Full: policy.Chain{"p0/m"},
-		Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p0/m"}}},
-	}
-	planB, errB := Build(wB.desired, wB.observed, wB.target, nil)
-	propComparePlan(t, wB, planB, errB)
-	if errB == nil || !asEmptyChain(errB, &ec) {
-		t.Fatalf("expected EmptyChainError for definition chain, got %v", errB)
-	}
-	if ec.File != "agent.md" || ec.Field != "polytoken.model" {
-		t.Fatalf("definition failure names wrong file/field: %+#v", ec)
-	}
-	if len(planB.Skipped) != 0 || len(planB.Edits) != 0 {
-		t.Fatalf("error plan must discard skipped entries: %+#v", planB.Skipped)
-	}
 }
 
 func asEmptyChain(err error, target **EmptyChainError) bool {
@@ -228,11 +168,8 @@ func asEmptyChain(err error, target **EmptyChainError) bool {
 	return ok
 }
 
-// TestReconcileUnmanagedChainsAndProjectScope pins: empty chains are
-// unmanaged (no edits, no skips, no error); project targets never emit
-// models-block edits; and a fully empty project plan is the zero-edit stamped
-// plan.
-func TestReconcileUnmanagedChainsAndProjectScope(t *testing.T) {
+// TestReconcileUnmanagedGlobalChains checks baseline edits and global chains.
+func TestReconcileUnmanagedGlobalChains(t *testing.T) {
 	providers := map[policy.MappingID]policy.Mapping{
 		"p0": propMapping(map[string]bool{"p0/m": true}, nil),
 		"p1": propMapping(map[string]bool{"p1/m": false}, nil),
@@ -253,42 +190,16 @@ func TestReconcileUnmanagedChainsAndProjectScope(t *testing.T) {
 		t.Fatalf("models block must honor baselines when healthy: %v", got)
 	}
 
-	// B: project target with managed chains emits no models edits.
-	wProject := propWorld{
-		desired:  policy.Desired{Version: 1, Providers: providers},
-		observed: observed,
-		target: policy.Target{
-			ID: "proj", Root: "/synthetic/root",
-			Full: policy.Chain{"p0/m", "p1/m"},
-			Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p1/m", "p0/m"}}},
-		},
-	}
-	planProject := propMustBuild(t, wProject)
-	for _, fe := range planProject.Edits {
-		if len(fe.Path) == 3 && fe.Path[0] == "models" {
-			t.Fatalf("project target emitted a models-block edit: %+#v", fe)
-		}
-	}
-	// Baseline-disabled p1/m is not a survivor anywhere.
-	if primary, fallback, _ := propDefProjection(t, planProject, "agent.md"); primary != "p0/m" || len(fallback) != 0 {
-		t.Fatalf("baseline-disabled model survived: primary=%q fallback=%v", primary, fallback)
-	}
-
-	// C: project target with no chains at all is a zero-edit stamped plan.
-	wEmpty := propWorld{
-		desired:  policy.Desired{Version: 1, Providers: providers},
-		observed: observed,
-		target:   policy.Target{ID: "proj-empty", Root: "/synthetic/root"},
-	}
-	planEmpty := propMustBuild(t, wEmpty)
-	if len(planEmpty.Edits) != 0 || len(planEmpty.Skipped) != 0 || planEmpty.Revision != 9 {
-		t.Fatalf("expected zero-edit plan, got %+#v", planEmpty)
+	wGlobal.target.Full = policy.Chain{"p1/m", "p0/m"}
+	plan = propMustBuild(t, wGlobal)
+	if primary := propScalarOf(t, plan, configFile, "defaults", "full"); primary != "p0/m" {
+		t.Fatalf("baseline-disabled model survived: %q", primary)
 	}
 }
 
 // TestReconcileModelGroupsSkipsTiersKeepsRest pins the modelgroups stamp: the
 // managed tier fields are skipped with the sanitized reason in order, while
-// definition edits and the global models block are unaffected.
+// the global models block remains managed.
 func TestReconcileModelGroupsSkipsTiersKeepsRest(t *testing.T) {
 	w := propWorld{
 		desired: policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
@@ -297,10 +208,9 @@ func TestReconcileModelGroupsSkipsTiersKeepsRest(t *testing.T) {
 		observed: state.State{Revision: 3},
 		target: policy.Target{
 			ID: "g", Root: "/synthetic/root", Global: true, UsesModelGroups: true,
-			Full:  policy.Chain{"p0/m"},
-			Mini:  policy.Chain{},
-			Nano:  policy.Chain{"p0/m"},
-			Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p0/m"}}},
+			Full: policy.Chain{"p0/m"},
+			Mini: policy.Chain{},
+			Nano: policy.Chain{"p0/m"},
 		},
 	}
 	plan := propMustBuild(t, w)
@@ -310,10 +220,6 @@ func TestReconcileModelGroupsSkipsTiersKeepsRest(t *testing.T) {
 	}
 	if !reflect.DeepEqual(plan.Skipped, wantSkipped) {
 		t.Fatalf("skipped = %+#v, want %+#v (empty chain stays unmanaged)", plan.Skipped, wantSkipped)
-	}
-	primary, _, _ := propDefProjection(t, plan, "agent.md")
-	if primary != "p0/m" {
-		t.Fatalf("modelgroups suppressed the definition edit: primary=%q", primary)
 	}
 	if got := propEnabledMap(t, plan); !got["p0/m"] {
 		t.Fatalf("modelgroups suppressed the models block: %v", got)
@@ -340,9 +246,9 @@ func TestReconcileGlobalModelsBlockSortedHonorsBaselineAndMode(t *testing.T) {
 		}},
 		observed: func() state.State {
 			s := state.State{Revision: 17}
-			propSetAxes(&s, "p1", state.QuotaLow, state.Available, false)            // reserve
-			propSetAxes(&s, "p2", state.QuotaNormal, state.Available, true)          // manual disable
-			propSetAxes(&s, "p3", state.QuotaExhausted, state.Available, false)      // exempt exhausted -> reserve
+			propSetAxes(&s, "p1", state.QuotaLow, state.Available, false)       // reserve
+			propSetAxes(&s, "p2", state.QuotaNormal, state.Available, true)     // manual disable
+			propSetAxes(&s, "p3", state.QuotaExhausted, state.Available, false) // exempt exhausted -> reserve
 			return s
 		}(),
 		target: policy.Target{ID: "g", Root: "/synthetic/root", Global: true},
@@ -375,22 +281,18 @@ func TestReconcileDuplicateOccurrencesSurviveInPlace(t *testing.T) {
 		observed: state.State{Revision: 5},
 		target: policy.Target{
 			ID: "d", Root: "/synthetic/root",
-			Full:        policy.Chain{"p0/m", "p1/m", "p0/m(high)", "p1/m", "p1/g(med)"},
-			Definitions: []policy.Definition{{
-				Path:  "agent.md",
-				Chain: policy.Chain{"p0/m", "p1/m", "p0/m(high)", "p1/m", "p1/g(med)"},
-			}},
+			Full: policy.Chain{"p0/m", "p1/m", "p0/m(high)", "p1/m", "p1/g(med)"},
 		},
 	}
 	plan := propMustBuild(t, w)
-	primary, fallback, has := propDefProjection(t, plan, "agent.md")
-	if primary != "p0/m" || !has {
-		t.Fatalf("primary = %q (has=%t)", primary, has)
+	order, err := EffectiveOrder(w.desired, w.observed, w.target.Full, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	// The exact surviving occurrences, primary included, preserve duplicates
 	// in desired order: p1/g is baseline-disabled and dropped entirely.
 	wantProjection := []string{"p0/m", "p1/m", "p0/m(high)", "p1/m"}
-	if got := append([]string{primary}, fallback...); !reflect.DeepEqual(got, wantProjection) {
+	if got := order; !reflect.DeepEqual(got, wantProjection) {
 		t.Fatalf("projection = %v, want duplicated occurrences preserved in place: %v", got, wantProjection)
 	}
 	if scalar := propScalarOf(t, plan, configFile, "defaults", "full"); scalar != "p0/m" {
@@ -452,8 +354,7 @@ func TestReconcileObservationClassesMatrix(t *testing.T) {
 				}(),
 				target: policy.Target{
 					ID: "m", Root: "/synthetic/root", Global: true,
-					Full:        policy.Chain{"p0/m"},
-					Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p0/m"}}},
+					Full: policy.Chain{"p0/m"},
 				},
 			}
 			propCheckSurvival(t, w, tc.wantAlive)
@@ -466,13 +367,13 @@ func TestReconcileObservationClassesMatrix(t *testing.T) {
 // fraction disables a non-exempt provider and clamps an exempt one to reserve.
 func TestReconcileSnapshotBoundaryMatrix(t *testing.T) {
 	snapshots := map[string]*quota.QuotaSnapshot{
-		"no poll":       nil,
-		"fresh":         {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(50), Limit: propFloat(100)}}},
+		"no poll":        nil,
+		"fresh":          {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(50), Limit: propFloat(100)}}},
 		"zero remaining": {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(100), Limit: propFloat(100)}}},
-		"overdrawn":     {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(120), Limit: propFloat(100)}}},
-		"unavailable":   {CheckedAt: propBaseTime, Availability: quota.QuotaUnavailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(0), Limit: propFloat(100)}}},
-		"windowless":    {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh},
-		"empty avail":   {CheckedAt: propBaseTime, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(50), Limit: propFloat(100)}}},
+		"overdrawn":      {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(120), Limit: propFloat(100)}}},
+		"unavailable":    {CheckedAt: propBaseTime, Availability: quota.QuotaUnavailable, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(0), Limit: propFloat(100)}}},
+		"windowless":     {CheckedAt: propBaseTime, Availability: quota.QuotaAvailable, Status: quota.SourceFresh},
+		"empty avail":    {CheckedAt: propBaseTime, Status: quota.SourceFresh, Windows: []quota.QuotaWindow{{Used: propFloat(50), Limit: propFloat(100)}}},
 	}
 	for name, snap := range snapshots {
 		for _, exempt := range []bool{false, true} {
@@ -491,7 +392,7 @@ func TestReconcileSnapshotBoundaryMatrix(t *testing.T) {
 					}(),
 					target: policy.Target{
 						ID: "s", Root: "/synthetic/root", Global: true,
-						Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p0/m"}}},
+						Full: policy.Chain{"p0/m"},
 					},
 				}
 				wantAlive := name == "no poll" || name == "fresh" || exempt
@@ -523,7 +424,7 @@ func propOverlayWorld(t *testing.T, lowQuotaForG1 bool, ranks RankLookup, routin
 		observed: state.State{Revision: 6},
 		target: policy.Target{
 			ID: "o", Root: "/synthetic/root",
-			Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"p0/m", "p1/m", "p2/m", "p3/m"}}},
+			Global: true, Full: policy.Chain{"p0/m", "p1/m", "p2/m", "p3/m"},
 		},
 		ranks: ranks,
 		bases: []string{"p0/m", "p1/m", "p2/m", "p3/m"},
@@ -543,16 +444,11 @@ func propOverlayWorld(t *testing.T, lowQuotaForG1 bool, ranks RankLookup, routin
 // desired order; the reserve partition overlays independently; and
 // routing-off is byte-identical to an empty rank lookup.
 func TestReconcileOverlayCuratedSlotInvariants(t *testing.T) {
-	// projectedOf returns the full survivor projection (primary followed by
-	// fallbacks) for the fixed definition chain.
+	// projectedOf returns the full effective order for the global chain.
 	projectedOf := func(t *testing.T, w propWorld) []string {
 		t.Helper()
 		plan := propMustBuild(t, w)
-		primary, fallback, _ := propDefProjection(t, plan, "agent.md")
-		if primary == "" {
-			t.Fatalf("definition edit missing")
-		}
-		return append([]string{primary}, fallback...)
+		return chainOrder(t, w.desired, w.observed, w.target, w.ranks, plan)
 	}
 
 	// Inter-group and unranked entries keep their slot positions; only the
@@ -595,10 +491,8 @@ func TestReconcileOverlayCuratedSlotInvariants(t *testing.T) {
 // Curated editor convergence
 
 // TestReconcileEditorConvergenceCurated applies one fixed successful plan
-// through the actual editors to hand-built LF config and LF/CRLF definition
-// documents: the managed values land exactly (including an inserted enabled
-// key, a preserved reasoning suffix, and a removed fallback list), untouched
-// regions keep their bytes, and a second application is byte-stable.
+// through the actual editor to a hand-built config: managed values land,
+// untouched regions keep their bytes, and a second application is byte-stable.
 func TestReconcileEditorConvergenceCurated(t *testing.T) {
 	w := propWorld{
 		desired: policy.Desired{Version: 1, Providers: map[policy.MappingID]policy.Mapping{
@@ -609,10 +503,6 @@ func TestReconcileEditorConvergenceCurated(t *testing.T) {
 		target: policy.Target{
 			ID: "e", Root: "/synthetic/root", Global: true,
 			Full: policy.Chain{"p0/m(med)"},
-			Definitions: []policy.Definition{
-				{Path: "agent-lf.md", Chain: policy.Chain{"p0/m", "p1/m", "p0/m(high)"}},
-				{Path: "agent-crlf.md", Chain: policy.Chain{"p0/m"}},
-			},
 		},
 	}
 	plan := propMustBuild(t, w)
@@ -623,8 +513,6 @@ func TestReconcileEditorConvergenceCurated(t *testing.T) {
 			"autonomous_permission_matcher:\n  classifier_model: placeholder-classifier\n" +
 			"models:\n  p0/m:\n    enabled: true\n  p1/m:\n    reasoning: high\n" +
 			"unrelated:\n  keep: unchanged\n"),
-		"agent-lf.md": []byte("---\npolytoken:\n  model: placeholder-model\n  fallback_models:\n    - stale/old\n---\n\nBody stays.\n"),
-		"agent-crlf.md": []byte("---\r\npolytoken:\r\n  model: placeholder-model\r\n  fallback_models:\r\n    - stale/old\r\n---\r\n\r\nBody stays.\r\n"),
 	}
 	once := propApplyPlan(t, plan, docs)
 	twice := propApplyPlan(t, plan, once)
@@ -644,11 +532,5 @@ func TestReconcileEditorConvergenceCurated(t *testing.T) {
 	}
 	if strings.Contains(cfg, "placeholder-full") {
 		t.Fatalf("managed placeholder survived:\n%s", cfg)
-	}
-	if strings.Contains(string(once["agent-lf.md"]), "stale/old") {
-		t.Fatalf("fallback removal did not land:\n%s", once["agent-lf.md"])
-	}
-	if !bytes.Contains(once["agent-crlf.md"], []byte("Body stays.\r\n")) {
-		t.Fatalf("CRLF body changed:\n%s", once["agent-crlf.md"])
 	}
 }

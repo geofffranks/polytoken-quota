@@ -3,7 +3,7 @@ package service
 // Signal-gate end-to-end tests (approved amendment: gating keys off the
 // use-it-or-lose-it routing signal; AC.1/2/3/4/6): the REAL coordinator path —
 // real policy loader, target registry, staging, validate runner driven by the
-// scripted CommandRunner, publisher with journal/backups, and state store —
+// scripted CommandRunner, publisher, and state store —
 // against the synthetic gate fixture, with enrolled providers carrying quota
 // configuration and seeded quota snapshots.
 

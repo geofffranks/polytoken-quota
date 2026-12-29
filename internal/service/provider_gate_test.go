@@ -4,13 +4,12 @@ package service
 //
 // The end-to-end suites wire the REAL coordinator path — real policy loader,
 // real target registry, real staging builder, real validate runner driven by a
-// scripted CommandRunner, real publisher with journal/backups, real state
+// scripted CommandRunner, real publisher, real state
 // store — against complete synthetic private staging roots. The planner tests
 // pin the pure decision table.
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -198,11 +197,8 @@ func (f *gateFixture) loadState() state.State {
 
 func (f *gateFixture) publisher() publish.Publisher {
 	return publish.Publisher{
-		Locker:      publish.NewFileLock(f.lockPath),
-		State:       f.store,
-		JournalPath: f.journalPath,
-		Backups:     publish.BackupStore{Root: f.backupRoot, Limit: 3},
-		Clock:       f.clock.Now,
+		Locker: publish.NewFileLock(f.lockPath),
+		State:  f.store,
 	}
 }
 
@@ -212,15 +208,14 @@ func (f *gateFixture) coordinator() *Coordinator {
 
 func (f *gateFixture) coordinatorWith(pub Publisher) *Coordinator {
 	return &Coordinator{
-		Lock:        publish.NewFileLock(f.lockPath),
-		Policy:      fixedPolicyLoader{desired: f.desired},
-		State:       StoreState{Store: f.store},
-		Targets:     NewTargetRegistry(),
-		Stage:       StagingStager{Builder: staging.Builder{TempRoot: f.stageTmp, AuthMode: staging.AuthInert, Sources: staging.FSMaterializer{GlobalDir: f.globalRoot}}},
-		Validate:    ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: f.runner}},
-		Publish:     pub,
-		Clock:       f.clock,
-		JournalPath: f.journalPath,
+		Lock:     publish.NewFileLock(f.lockPath),
+		Policy:   fixedPolicyLoader{desired: f.desired},
+		State:    StoreState{Store: f.store},
+		Targets:  NewTargetRegistry(),
+		Stage:    StagingStager{Builder: staging.Builder{TempRoot: f.stageTmp, AuthMode: staging.AuthInert, Sources: staging.FSMaterializer{GlobalDir: f.globalRoot}}},
+		Validate: ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: f.runner}},
+		Publish:  pub,
+		Clock:    f.clock,
 	}
 }
 
@@ -300,8 +295,8 @@ func TestPlanProviderGateDecisionTable(t *testing.T) {
 		own  map[string]state.ProviderOwnership
 		// expectations
 		disable, restore bool
-		claim                      *state.ProviderOwnership // expected new/released claim on publish
-		claimReleased              bool
+		claim            *state.ProviderOwnership // expected new/released claim on publish
+		claimReleased    bool
 	}{
 		{"reserve absent key gates off and claims absent baseline", reserve, configAbsent, nil, true, false, &state.ProviderOwnership{BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
 		{"reserve true gates off and claims true baseline", reserve, configTrue, nil, true, false, &state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 3}, false},
@@ -728,70 +723,9 @@ func TestProviderGateCombinedMultiProviderSingleTransaction(t *testing.T) {
 	}
 	// Project roots were staged and validated with the composed global layer.
 	joined := strings.Join(f.runner.calls, "\n")
-	if !strings.Contains(joined, "quota-stage-project-a") {
-		t.Fatalf("project root not staged/validated: %v", f.runner.calls)
+	if !strings.Contains(joined, "quota-stage-global") || strings.Contains(joined, "quota-stage-project-a") {
+		t.Fatalf("unexpected validation roots: %v", f.runner.calls)
 	}
-}
-
-func TestProviderGateRegisteredProjectSafety(t *testing.T) {
-	t.Run("project roots are evaluated with the composed global layer", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, []string{"project-a", "project-b"})
-		f.seedState(1, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 0 {
-			t.Fatalf("out=%+v", out)
-		}
-		joined := strings.Join(f.runner.calls, "\n")
-		for _, want := range []string{"quota-stage-global", "quota-stage-project-a", "quota-stage-project-b"} {
-			if !strings.Contains(joined, want) {
-				t.Fatalf("staged validation missing %s:\n%s", want, joined)
-			}
-		}
-	})
-
-	t.Run("a failing later project refuses the whole publication", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, []string{"project-a", "project-b"})
-		f.runner.failContains = "quota-stage-project-b"
-		f.seedState(3, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
-		before := f.readGlobalConfig()
-
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 3 {
-			t.Fatalf("out=%+v want every target pending", out)
-		}
-		var globalPending, projectBPending bool
-		for _, o := range out.Targets {
-			if o.Pending == nil {
-				t.Fatalf("target %s reported applied during a refused publication", o.TargetID)
-			}
-			switch o.TargetID {
-			case "global":
-				globalPending = true
-				if !strings.Contains(o.Pending.Summary, "project-b") {
-					t.Fatalf("global pending=%q want the publication-withheld reason naming project-b", o.Pending.Summary)
-				}
-			case "project-b":
-				projectBPending = true
-				if o.Pending.Stage != "validate" {
-					t.Fatalf("project-b stage=%q want validate", o.Pending.Stage)
-				}
-			}
-		}
-		if !globalPending || !projectBPending {
-			t.Fatalf("out=%+v want global and project-b pending", out)
-		}
-		if got := f.readGlobalConfig(); got != before {
-			t.Fatal("global config edited despite a failing registered project")
-		}
-		if f.journalExists() {
-			t.Fatal("journal written for a refused publication")
-		}
-		st := f.loadState()
-		f.requireNoPendingEdit(t, st)
-		if len(st.EventHistory.Events) != 0 {
-			t.Fatalf("durable events=%d want 0 (quota/history stay independent of the failed edit)", len(st.EventHistory.Events))
-		}
-	})
 }
 
 // --- AC.7: byte preservation, dry-run, journal recovery ----------------------
@@ -839,7 +773,7 @@ func TestProviderGateDryRunNoPublish(t *testing.T) {
 	}
 	// The evaluation itself is real: every registered root was staged.
 	joined := strings.Join(f.runner.calls, "\n")
-	if !strings.Contains(joined, "quota-stage-global") || !strings.Contains(joined, "quota-stage-project-a") {
+	if !strings.Contains(joined, "quota-stage-global") || strings.Contains(joined, "quota-stage-project-a") {
 		t.Fatalf("dry-run did not stage/validate the registered roots:\n%s", joined)
 	}
 }
@@ -863,12 +797,14 @@ func TestProviderGateAtomicPublishConflictAndRecover(t *testing.T) {
 		if got := f.readGlobalConfig(); got != before {
 			t.Fatal("publish fault edited live bytes")
 		}
-		f.requireNoPendingEdit(t, f.loadState())
-		if !f.journalExists() {
-			t.Fatal("journal not retained after the interrupted apply")
+		if own := f.loadState().ProviderOwnership["gp"]; !own.Owned || !own.BaselinePresent || !own.BaselineValue {
+			t.Fatalf("claim not retained after rename failure: %+v", own)
+		}
+		if f.journalExists() {
+			t.Fatal("rename failure created a journal")
 		}
 
-		// Retry without the fault: recovery first, then the gate converges.
+		// Retry without the fault; the gate converges.
 		out = f.coordinator().Reconcile(context.Background(), false, false, false)
 		if !out.Accepted || out.PendingCount() != 0 {
 			t.Fatalf("retry out=%+v", out)
@@ -886,62 +822,61 @@ func TestProviderGateAtomicPublishConflictAndRecover(t *testing.T) {
 		}
 	})
 
-	t.Run("crash after renames rolls the ownership snapshot forward", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		before := f.readGlobalConfig()
-		offBytes := strings.Replace(before, "    # operator-set value\n    enabled: true", "    # operator-set value\n    enabled: false", 1)
-		// Simulated crash: the renames landed (live bytes are off) and the
-		// journal carrying the intended ownership snapshot is durable, but the
-		// state commit never happened.
-		f.writeGlobalConfig(offBytes)
-		newHash := sha256.Sum256([]byte(offBytes))
-		oldHash := sha256.Sum256([]byte(before))
-		journal := map[string]any{
-			"schema":         1,
-			"prior_revision": 7,
-			"next_revision":  8,
-			"target_id":      "global",
-			"managed_root":   f.globalRoot,
-			"replacements": []map[string]any{{
-				"live_path": f.configPath,
-				"temp_path": f.configPath,
-				"old_hash":  fmtHash(oldHash),
-				"new_hash":  fmtHash(newHash),
-				"mode":      0o600,
-				"applied":   true,
-			}},
-			"intended":      map[string]any{"attempted_revision": 8, "applied_revision": 8, "attempted_at_unix": f.clock.t.Unix(), "applied_at_unix": f.clock.t.Unix()},
-			"ownership_set": true,
-			"ownership":     map[string]any{"gp": map[string]any{"baseline_present": true, "baseline_value": true, "owned": true}},
-		}
-		data, err := json.Marshal(journal)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(f.journalPath), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(f.journalPath, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
+}
 
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 0 {
-			t.Fatalf("out=%+v want recovery then a clean no-edit reconcile", out)
-		}
-		if got := f.readGlobalConfig(); got != offBytes {
-			t.Fatal("recovery did not keep the rolled-forward bytes")
-		}
-		st := f.loadState()
-		own := st.ProviderOwnership["gp"]
-		if !own.Owned || !own.BaselinePresent || !own.BaselineValue {
-			t.Fatalf("ownership=%+v want the rolled-forward claim", own)
-		}
-		if f.journalExists() {
-			t.Fatal("journal not removed after recovery")
-		}
-	})
+func TestProviderGatePreservesIndependentEditDuringValidation(t *testing.T) {
+	f := newGateFixture(t, []string{"gp"}, nil)
+	f.seedState(1, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
+	edited := f.readGlobalConfig() + "\n# independent edit\n"
+	runner := &toggleMutationRunner{onValidate: func() { f.writeGlobalConfig(edited) }}
+	coord := f.coordinator()
+	coord.Validate = ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: runner}}
+	out := coord.Reconcile(context.Background(), false, false, false)
+	if !out.Accepted || out.PendingCount() != 1 {
+		t.Fatalf("expected pending refusal: %+v", out)
+	}
+	if got := f.readGlobalConfig(); got != edited {
+		t.Fatalf("independent edit overwritten: %s", got)
+	}
+	if claims := f.loadState().ProviderOwnership; len(claims) != 0 {
+		t.Fatalf("refusal left claims: %+v", claims)
+	}
+}
+
+func TestProviderGateLandedFailurePreservesClaim(t *testing.T) {
+	for _, caller := range []string{"reconcile", "check"} {
+		t.Run(caller, func(t *testing.T) {
+			f := newGateFixture(t, []string{"gp"}, nil)
+			f.seedState(1, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
+			before := f.readGlobalConfig()
+			pub := f.publisher()
+			pub.Fault = func(step string) error {
+				if step == "dir-fsync" {
+					return publish.ErrInjected
+				}
+				return nil
+			}
+			coord := f.coordinatorWith(PublisherAdapter{Publisher: pub})
+			var out Outcome
+			if caller == "check" {
+				f.desired.Providers["gp"] = policy.Mapping{Quota: &policy.QuotaConfig{Adapter: "codex", FreshnessTTL: 30 * time.Minute, BalanceGroup: "default", Weight: 1}}
+				coord.Policy = fixedPolicyLoader{desired: f.desired}
+				coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{"gp": {MappingID: "gp", Status: quota.SourceFresh, CheckedAt: f.clock.t}}}
+				out = coord.QuotaCheck(context.Background(), "", true)
+			} else {
+				out = coord.Reconcile(context.Background(), false, false, false)
+			}
+			if out.PendingCount() != 1 {
+				t.Fatalf("expected publish failure: %+v", out)
+			}
+			if got := f.readGlobalConfig(); got == before {
+				t.Fatal("rename did not land")
+			}
+			if claim := f.loadState().ProviderOwnership["gp"]; !claim.Owned || !claim.BaselineValue {
+				t.Fatalf("landed claim lost: %+v", claim)
+			}
+		})
+	}
 }
 
 // --- check --reconcile wiring -------------------------------------------------
@@ -1525,17 +1460,6 @@ func TestProviderGateKeepEnabledSparesSignalDisable(t *testing.T) {
 			t.Fatalf("claims = %+v, want the stale signal claim released", st.ProviderOwnership)
 		}
 	})
-}
-
-// fmtHash renders a sha256 digest as the journal's hex form.
-func fmtHash(d [32]byte) string {
-	const hex = "0123456789abcdef"
-	out := make([]byte, 64)
-	for i, b := range d {
-		out[i*2] = hex[b>>4]
-		out[i*2+1] = hex[b&0x0f]
-	}
-	return string(out)
 }
 
 // validationRefusalStub is a Validator that fails every candidate with a fixed

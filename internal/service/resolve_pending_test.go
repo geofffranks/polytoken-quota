@@ -48,7 +48,7 @@ func assertSyntheticPendingsRetired(t *testing.T, saved state.State) {
 // target resolution succeeds retires stale quota-reconcile and
 // manual-resolution pendings so doctor stops reporting fixed resolution errors.
 func TestReconcileSuccessRetiresStaleSyntheticPendings(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.recovered = seededState()
 	out := spy.Coordinator.Reconcile(context.Background(), false, false, false)
 	if !out.Accepted || out.Error != nil {
@@ -60,7 +60,7 @@ func TestReconcileSuccessRetiresStaleSyntheticPendings(t *testing.T) {
 // TestManualDisableSuccessRetiresStaleSyntheticPendings proves a manual
 // command whose target resolution succeeds retires stale synthetic pendings.
 func TestManualDisableSuccessRetiresStaleSyntheticPendings(t *testing.T) {
-	spy := newCoordinatorSpy().withTargets("global", validTargetKey)
+	spy := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 	spy.recovered = seededState()
 	out := spy.Coordinator.Disable(context.Background(), "codex-mapping")
 	if !out.Accepted {
@@ -73,7 +73,7 @@ func TestManualDisableSuccessRetiresStaleSyntheticPendings(t *testing.T) {
 // check --reconcile path retires stale synthetic pendings once target
 // resolution succeeds — the ghost that kept a fixed stat failed visible.
 func TestQuotaCheckReconcileSuccessRetiresStaleSyntheticPendings(t *testing.T) {
-	spy := newQuotaCheckSpy().withTargets("global", validTargetKey)
+	spy := newQuotaCheckSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 20)

@@ -160,7 +160,7 @@ func upgradeSnapshot(mappingID string) *quota.QuotaSnapshot {
 
 func newUpgradeCoordinator(t *testing.T, desired policy.Desired, prior state.State) *coordinatorSpy {
 	t.Helper()
-	spy := newQuotaCheckSpy().withTargets("global", validTargetKey)
+	spy := newQuotaCheckSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Policy = fixedUpgradePolicy{desired: desired}
 	pollerOf(spy).results["codex"] = *upgradeSnapshot("codex")
 	spy.Coordinator.State = seededStateStore{state: prior, spy: spy}

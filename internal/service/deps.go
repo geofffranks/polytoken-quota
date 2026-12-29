@@ -4,8 +4,8 @@ package service
 // testability: production wires concrete adapters (state.Store, the staging
 // Builder, the validate Runner, etc.) while tests inject recording spies. The
 // Coordinator owns the single locked transaction path and never re-enters a
-// dependency's own locking — Recover and Apply here publish per-target files and
-// recover prior journals under the Coordinator's already-held lock.
+// dependency's own locking — publication runs under the Coordinator's
+// already-held lock.
 
 import (
 	"context"
@@ -70,11 +70,9 @@ type Reconciler interface {
 }
 
 // Stager materializes an isolated validation staging candidate for one target.
-// It wraps staging.Builder.Build. globalPlan is the global target's rendered
-// plan when res is a project target, passed so the project candidate's global
-// layer mirrors the reconciled global view (nil otherwise).
+// It wraps staging.Builder.Build for the global configuration.
 type Stager interface {
-	Stage(ctx context.Context, res target.Resolved, plan reconcile.Plan, globalPlan *reconcile.Plan) (staging.Candidate, error)
+	Stage(ctx context.Context, res target.Resolved, plan reconcile.Plan) (staging.Candidate, error)
 }
 
 // Validator runs the bounded startup-equivalent validation against one staged
@@ -83,12 +81,9 @@ type Validator interface {
 	Validate(ctx context.Context, c staging.Candidate, timeout time.Duration) validate.Result
 }
 
-// Publisher recovers any prior unfinished apply journal and publishes one
-// target's validated candidate files. The Coordinator holds the advisory lock
-// and calls Recover once, then ApplyUnderLock per valid target; neither
-// re-locks.
+// Publisher publishes a validated replacement and its associated state. The
+// Coordinator holds the advisory lock when it calls ApplyUnderLock.
 type Publisher interface {
-	Recover(ctx context.Context, prior state.State) (state.State, error)
 	// ApplyUnderLock publishes tx's validated candidate files without acquiring
 	// the lock. ApplyUnderLock must NOT acquire the lock; the caller (the
 	// Coordinator) holds it for the whole transaction. This is a hard contract:

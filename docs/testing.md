@@ -18,7 +18,7 @@ The workflow-policy script also cross-builds and packages release archives. Its 
 
 ## Property suites and budgets
 
-The ordinary `go test ./...` and race runs use deterministic fixed-domain properties and the existing Rapid properties with CI defaults (`RAPID_CHECKS=100`, `RAPID_SEED=1`, `RAPID_SHRINKTIME=10s`). Publisher filesystem histories run a bounded representative baseline: ten single-file seeds cycle every journal/backup/temp/rename/state fault boundary, while ten two-/three-file seeds cycle every post-journal boundary and fail at every live-rename position (including the second rename). Full mode expands single-file histories to 80 seeds and multi-file histories to 48; repeated filesystem histories can make the publish package the longest default package. All test files and publisher artifacts use private `t.TempDir` roots and synthetic bytes. These tests model recovery outcomes and do **not** claim a multi-file atomic reader snapshot.
+The ordinary `go test ./...` and race runs use deterministic fixed-domain properties and the existing Rapid properties with CI defaults (`RAPID_CHECKS=100`, `RAPID_SEED=1`, `RAPID_SHRINKTIME=10s`). Publisher tests use private temporary roots and synthetic bytes to exercise single-file publication and failure boundaries.
 
 The retained suite inventory is:
 
@@ -26,19 +26,18 @@ The retained suite inventory is:
 |---|---|---|---|
 | Quota, selection, policy import, target ownership | deterministic boundary tests and Rapid generators | fast + full Rapid | synthetic states/files; no live provider calls |
 | Notice delivery and reload authority | generated histories with fake HTTP transport and synthetic session marker | fast + full | fake transport, not a live daemon; tests authority checks, not reservation against a new turn |
-| Coordinator retry and partial target writes | finite schedules and fake publishers | fast + full | partial-history model does not implement filesystem journaling |
-| Publisher recovery and reader visibility | real OS filesystem/journal under temporary roots | bounded default + full | final recovery is asserted; intermediate multi-file visibility may be mixed |
+| Publisher safety | real OS filesystem under temporary roots | default | single-file publication and failure handling |
 | Native Go fuzz targets | explicit allowlist in `property-discovery.yml` | Linux discovery only | offline synthetic inputs; one target at a time |
 
 For local full filesystem discovery, record the positive seed and use an explicit finite case budget. The same configuration and revision reproduce the generated schedule; changing generator code or Go/Rapid versions can change behavior.
 
 ```sh
-PUBLISH_HISTORY_MODE=full PUBLISH_HISTORY_SEED=20261022 PUBLISH_MULTI_SEED=20261022 \
-  go test ./internal/publish ./internal/notice ./internal/service \
-  -run 'Generated|History|ReloadAuthority|ReaderAtRename' -count=1 -timeout=15m
+NOTICE_HISTORY_MODE=full NOTICE_HISTORY_SEED=20261022 \
+  go test ./internal/notice \
+  -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
 ```
 
-Publisher defaults are bounded; use `PUBLISH_HISTORY_CASES` (1–500) to set the single-file case budget and `PUBLISH_MULTI_CASES` (1–500) to set the multi-file case budget. `PUBLISH_MULTI_SEED` selects the first multi-file seed; `PUBLISH_HISTORY_SEED` selects the first single-file seed. Seed variables must be positive decimal integers. `PUBLISH_HISTORY_MODE=full` expands the default single-file histories to 80 cases. Notice history counts can be set with `NOTICE_HISTORY_CASES` or `NOTICE_AUTHORITY_CASES` (1–500). Seeds alone do not guarantee replay across revisions: record tested SHA, Go version, platform, mode and budget.
+Notice history counts can be set with `NOTICE_HISTORY_CASES` or `NOTICE_AUTHORITY_CASES` (1–500). Seeds alone do not guarantee replay across revisions: record tested SHA, Go version, platform, mode and budget.
 
 For weekly/manual Linux Rapid discovery, the workflow uses 1,000 checks and a run-specific seed (manual `replay_seed` overrides it). Fixed-domain exhaustive loops remain fixed; varying Rapid does not broaden those finite cases. Each allowlisted native fuzz target runs separately with `-parallel=1`, 60 seconds and a finite 90-second Go timeout; no retries hide failures.
 

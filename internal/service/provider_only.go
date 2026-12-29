@@ -48,16 +48,6 @@ type MigrationPreview struct {
 	// LegacyOwnedEdits enumerates the legacy quota-authored managed fields that
 	// persist as operator-owned after the migration. Empty on a first init.
 	LegacyOwnedEdits []LegacyOwnedEdit `json:"legacy_owned_edits,omitempty"`
-	// BackupsPath is the bounded backup store holding pre-apply backups of
-	// every managed file quota has edited. Empty when unknown.
-	BackupsPath string `json:"backups_path,omitempty"`
-	// BackupsPresent reports whether any backup exists at BackupsPath yet.
-	BackupsPresent bool `json:"backups_present"`
-	// JournalPath is the write-ahead apply journal recording committed edits
-	// for crash recovery. Empty when unknown.
-	JournalPath string `json:"journal_path,omitempty"`
-	// JournalPresent reports whether a journal exists at JournalPath yet.
-	JournalPresent bool `json:"journal_present"`
 	// PolicyBackupPath is where the replaced legacy policy file itself is
 	// preserved during a migration. Empty when unknown (first init).
 	PolicyBackupPath string `json:"policy_backup_path,omitempty"`
@@ -114,14 +104,6 @@ func (c *Coordinator) buildMigrationPreview(proposal policy.Desired, existing *p
 		Mode:              string(policy.ModeProviderOnly),
 		EnrolledProviders: sortedProviderIDs(proposal),
 		GlobalRoot:        proposal.Global.Root,
-		BackupsPath:       c.BackupsPath,
-		JournalPath:       c.JournalPath,
-	}
-	if c.BackupsPath != "" {
-		p.BackupsPresent = pathExists(c.BackupsPath)
-	}
-	if c.JournalPath != "" {
-		p.JournalPresent = pathExists(c.JournalPath)
 	}
 	if existing != nil && !existing.ProviderOnly() {
 		p.LegacyOwnedEdits = legacyOwnedEdits(existing)
@@ -143,12 +125,6 @@ func migrationRollbackGuidance(p MigrationPreview) []string {
 	if p.PolicyBackupPath != "" {
 		lines = append(lines, fmt.Sprintf("the replaced legacy policy is preserved at %s; restore it to that file's original name to undo the migration", p.PolicyBackupPath))
 	}
-	if p.BackupsPath != "" {
-		lines = append(lines, fmt.Sprintf("pre-apply backups of every managed file quota has edited remain under %s; restoring a backup reverts that file's last quota-authored edit", p.BackupsPath))
-	}
-	if p.JournalPath != "" {
-		lines = append(lines, fmt.Sprintf("committed edits are recorded in the apply journal at %s for crash recovery", p.JournalPath))
-	}
 	lines = append(lines,
 		"the migration only replaces the quota policy file; Polytoken configuration bytes are never touched",
 		"legacy chain management and provider-only reconciliation are separate paths; rerun init without --provider-only (restoring the preserved policy first) to return to legacy behavior",
@@ -161,7 +137,7 @@ func migrationRollbackGuidance(p MigrationPreview) []string {
 // chains, and the enumerated model baselines. These persist as operator-owned
 // bytes after migration.
 func legacyOwnedEdits(existing *policy.Desired) []LegacyOwnedEdit {
-	out := make([]LegacyOwnedEdit, 0, len(existing.Projects)+1)
+	var out []LegacyOwnedEdit
 	appendTarget := func(t policy.Target) {
 		id := t.ID
 		if id == "" {
@@ -179,19 +155,8 @@ func legacyOwnedEdits(existing *policy.Desired) []LegacyOwnedEdit {
 				Detail: fmt.Sprintf("%d chain entr(ies) stay as configured", len(c.chain)),
 			})
 		}
-		for _, d := range t.Definitions {
-			out = append(out, LegacyOwnedEdit{
-				TargetID: id, File: d.Path, Field: "definition chain",
-				Detail: fmt.Sprintf("%d chain entr(ies) stay as configured", len(d.Chain)),
-			})
-		}
 	}
-	if existing.Global.Root != "" || len(existing.Global.Definitions) > 0 || len(existing.Global.Full) > 0 {
-		appendTarget(existing.Global)
-	}
-	for _, p := range existing.Projects {
-		appendTarget(p)
-	}
+	appendTarget(existing.Global)
 	ids := make([]string, 0, len(existing.Providers))
 	for id := range existing.Providers {
 		ids = append(ids, string(id))

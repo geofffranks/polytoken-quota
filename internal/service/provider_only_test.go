@@ -174,13 +174,6 @@ providers:
 global:
   root: %GLOBAL%
   full: [codex/gpt-5.6-sol]
-  definitions:
-    - path: facets/reader.md
-      chain: [codex/gpt-5.6-sol]
-projects:
-  - id: proj
-    root: %PROJ%
-    mini: [codex/gpt-5.6-sol]
 operational:
   validation_timeout: 45s
   notice_path: /tmp/pq-notice.json
@@ -216,7 +209,6 @@ func newMigrationFixture(t *testing.T) (*Coordinator, string, string, string, []
 		t.Fatal(err)
 	}
 	store := state.Store{Path: filepath.Join(home, "state.json"), RecoveredRetention: 24 * time.Hour}
-	journalPath := filepath.Join(home, "journal", "apply.json")
 	coord := &Coordinator{
 		Lock:         realFlock{path: filepath.Join(home, "lock", "apply.lock")},
 		Policy:       FilePolicyLoader{Path: desiredPath},
@@ -225,13 +217,9 @@ func newMigrationFixture(t *testing.T) (*Coordinator, string, string, string, []
 		Publish: PublisherAdapter{Publisher: publish.Publisher{
 			Locker:      realFlock{path: filepath.Join(home, "lock", "apply.lock")},
 			State:       store,
-			JournalPath: journalPath,
-			Backups:     publish.BackupStore{Root: filepath.Join(home, "backups"), Limit: 2},
 			ManagedRoot: globalDir,
 		}},
-		Sources:     policy.FilesystemSourceReader{GlobalDir: globalDir, DesiredPath: desiredPath},
-		JournalPath: journalPath,
-		BackupsPath: filepath.Join(home, "backups"),
+		Sources: policy.FilesystemSourceReader{GlobalDir: globalDir, DesiredPath: desiredPath},
 	}
 	return coord, desiredPath, globalDir, projectDir, []byte(legacy)
 }
@@ -245,7 +233,7 @@ func newMigrationFixture(t *testing.T) (*Coordinator, string, string, string, []
 // configuration bytes and the replaced policy file.
 func TestProviderOnlyMigrationPreviewAndLegacyBytePreservation(t *testing.T) {
 	ctx := context.Background()
-	coord, desiredPath, globalDir, projectDir, legacyBytes := newMigrationFixture(t)
+	coord, desiredPath, globalDir, _, legacyBytes := newMigrationFixture(t)
 
 	configBefore, err := os.ReadFile(filepath.Join(globalDir, "config.yaml"))
 	if err != nil {
@@ -266,12 +254,12 @@ func TestProviderOnlyMigrationPreviewAndLegacyBytePreservation(t *testing.T) {
 	for _, e := range p.LegacyOwnedEdits {
 		classes[e.Field] = true
 	}
-	for _, want := range []string{"defaults.full", "definition chain", "models"} {
+	for _, want := range []string{"defaults.full", "models"} {
 		if !classes[want] {
 			t.Fatalf("preview missing legacy owned edit class %q; got %+v", want, p.LegacyOwnedEdits)
 		}
 	}
-	if p.BackupsPath == "" || p.JournalPath == "" || p.PolicyBackupPath != desiredPath+policy.PolicyBackupSuffix {
+	if p.PolicyBackupPath != desiredPath+policy.PolicyBackupSuffix {
 		t.Fatalf("preview references=%+v", p)
 	}
 	if len(p.Rollback) == 0 {
@@ -311,16 +299,8 @@ func TestProviderOnlyMigrationPreviewAndLegacyBytePreservation(t *testing.T) {
 	if len(loaded.Providers) != 2 || loaded.Global.Root != globalDir {
 		t.Fatalf("migrated policy=%+v", loaded)
 	}
-	// The migration preserves the explicitly registered project root as an
-	// id/root-only target — never chains, definitions, or unregistered roots.
-	if len(loaded.Projects) != 1 {
-		t.Fatalf("migrated projects=%+v want the registered root preserved", loaded.Projects)
-	}
-	reg := loaded.Projects[0]
-	if reg.ID != "proj" || reg.Root != projectDir || reg.Global ||
-		len(reg.Definitions) != 0 || len(reg.Full) != 0 || len(reg.Mini) != 0 ||
-		len(reg.Nano) != 0 || len(reg.Classifier) != 0 {
-		t.Fatalf("migrated project=%+v want id/root-only registration at %s", reg, projectDir)
+	if len(loaded.Projects) != 0 {
+		t.Fatalf("migrated projects=%+v, want none", loaded.Projects)
 	}
 	if loaded.Operational.NoticePath != "/tmp/pq-notice.json" {
 		t.Fatalf("operational section not preserved: %+v", loaded.Operational)

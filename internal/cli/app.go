@@ -315,12 +315,6 @@ func writeMigrationPreviewText(w io.Writer, m *service.MigrationPreview) {
 	} else {
 		fmt.Fprintln(w, "  legacy quota-authored edits: none recorded (first init)")
 	}
-	if m.BackupsPath != "" {
-		fmt.Fprintf(w, "  managed-file backups: %s (%s)\n", m.BackupsPath, presenceText(m.BackupsPresent))
-	}
-	if m.JournalPath != "" {
-		fmt.Fprintf(w, "  apply journal: %s (%s)\n", m.JournalPath, presenceText(m.JournalPresent))
-	}
 	if m.PolicyBackupPath != "" {
 		fmt.Fprintf(w, "  replaced policy preserved at: %s (%s)\n", m.PolicyBackupPath, presenceText(m.PolicyBackupPresent))
 	}

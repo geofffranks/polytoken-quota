@@ -494,8 +494,7 @@ def data_problems:
        else empty end else empty end),
     (.windows[]? | window_pct(.) | select(.pct == null or .bad) | "missing or invalid quota window data") ];
 def independent_problem:
-  .code == "target-pending" or .code == "quota-reconcile-pending"
-  or .code == "journal-incomplete" or .code == "state-unreadable"
+  .code == "target-pending" or .code == "state-unreadable"
   or .code == "quota-attempt-failed" or .code == "quota-partial"
   or .code == "quota-partial-unusable" or .code == "quota-unusable"
   or .code == "quota-missing-snapshot" or .code == "quota-stale-snapshot";

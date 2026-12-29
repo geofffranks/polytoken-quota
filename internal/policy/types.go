@@ -113,12 +113,11 @@ type OnChangeAction struct {
 }
 
 // Operational holds bounded operational settings. A valid policy requires every
-// duration to be positive and BackupCount to be at least one.
+// duration to be positive.
 type Operational struct {
 	ValidationTimeout  time.Duration
 	LockWait           time.Duration
 	RecoveredRetention time.Duration
-	BackupCount        int
 	// NoticePath overrides the reconciliation-notice file location. When empty,
 	// notice.ResolvePath defaults to ~/.local/polytoken-quota/notice.json.
 	NoticePath string

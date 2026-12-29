@@ -23,52 +23,12 @@ type FilesystemSourceReader struct {
 }
 
 func (r FilesystemSourceReader) Global(ctx context.Context) (SourceSet, error) {
-	return r.readSet(ctx, r.GlobalDir, "global", true, true)
-}
-
-func (r FilesystemSourceReader) Projects(ctx context.Context) ([]SourceSet, error) {
-	if r.DesiredPath == "" {
-		// Without a policy path there are no registered projects to read;
-		// registration comes only from the policy, never from a scan.
-		return nil, nil
-	}
-	d, err := Load(r.DesiredPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("policy: read registered projects: %w", err)
-	}
-	out := make([]SourceSet, 0, len(d.Projects))
-	for _, p := range d.Projects {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		set, err := r.readSet(ctx, p.Root, p.ID, false, true)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, set)
-	}
-	return out, nil
-}
-
-func (r FilesystemSourceReader) readSet(ctx context.Context, root, id string, global, readConfig bool) (SourceSet, error) {
+	root := r.GlobalDir
 	if err := ctx.Err(); err != nil {
 		return SourceSet{}, err
 	}
 	if root == "" {
 		return SourceSet{}, errors.New("policy: source root is empty")
-	}
-	if !global {
-		// Project roots may be registered at the project directory; the
-		// configuration layer lives in its .polytoken subdirectory unless the
-		// root itself is already the configuration directory.
-		canonical, err := CanonicalProjectRoot(root)
-		if err != nil {
-			return SourceSet{}, fmt.Errorf("policy: project %s: %w", id, err)
-		}
-		root = canonical
 	}
 	root, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
@@ -77,30 +37,10 @@ func (r FilesystemSourceReader) readSet(ctx context.Context, root, id string, gl
 	if _, err := os.Stat(root); err != nil {
 		return SourceSet{}, fmt.Errorf("policy: source root %q: %w", root, err)
 	}
-	set := SourceSet{ID: id, Root: root, Global: global}
-	if readConfig {
-		set.Config, err = readManagedConfig(filepath.Join(root, "config.yaml"))
-		if err != nil {
-			return SourceSet{}, err
-		}
-	}
-	paths, err := discoverManagedFiles(root)
+	set := SourceSet{ID: "global", Root: root, Global: true}
+	set.Config, err = readManagedConfig(filepath.Join(root, "config.yaml"))
 	if err != nil {
-		return SourceSet{}, fmt.Errorf("policy: discover %s source: %w", id, err)
-	}
-	for _, rel := range paths {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-		if err != nil {
-			return SourceSet{}, fmt.Errorf("policy: read definition %q: %w", rel, err)
-		}
-		def, ok, err := readManagedDefinition(data)
-		if err != nil {
-			return SourceSet{}, fmt.Errorf("policy: read definition %q: %w", rel, err)
-		}
-		if ok {
-			def.Path = rel
-			set.Definitions = append(set.Definitions, def)
-		}
+		return SourceSet{}, err
 	}
 	return set, nil
 }

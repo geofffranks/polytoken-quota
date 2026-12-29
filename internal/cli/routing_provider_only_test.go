@@ -18,8 +18,8 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/publish"
 	"github.com/geofffranks/polytoken-quota/internal/service"
-	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/staging"
+	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
 )
 
@@ -89,10 +89,9 @@ func newCliToggleFixture(t *testing.T) (Dependencies, string, *toggleCommandRunn
 			TempRoot: filepath.Join(base, "stage"), AuthMode: staging.AuthInert,
 			Sources: staging.FSMaterializer{GlobalDir: globalRoot},
 		}},
-		Validate:    service.ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: runner}},
-		Publish:     service.PublisherAdapter{Publisher: publish.Publisher{Locker: publish.NewFileLock(filepath.Join(base, "lock", "apply.lock")), State: state.Store{Path: filepath.Join(base, "state.json"), Now: cliToggleClock{}.Now, RecoveredRetention: 24 * time.Hour}, JournalPath: filepath.Join(base, "journal", "apply.json"), Backups: publish.BackupStore{Root: filepath.Join(base, "backups"), Limit: 3}, Clock: cliToggleClock{}.Now}},
-		Clock:       cliToggleClock{},
-		JournalPath: filepath.Join(base, "journal", "apply.json"),
+		Validate: service.ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: runner}},
+		Publish:  service.PublisherAdapter{Publisher: publish.Publisher{Locker: publish.NewFileLock(filepath.Join(base, "lock", "apply.lock")), State: state.Store{Path: filepath.Join(base, "state.json"), Now: cliToggleClock{}.Now, RecoveredRetention: 24 * time.Hour}}},
+		Clock:    cliToggleClock{},
 	}
 	return Dependencies{Mutator: coord}, configPath, runner
 }

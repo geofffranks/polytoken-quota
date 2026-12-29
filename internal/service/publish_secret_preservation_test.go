@@ -42,8 +42,6 @@ func TestPublishPreservesRealSecrets(t *testing.T) {
 
 	statePath := filepath.Join(root, "state.json")
 	lockPath := filepath.Join(root, "lock", "apply.lock")
-	journalPath := filepath.Join(root, "journal", "apply.json")
-	backupRoot := filepath.Join(root, "backups")
 	stageTmp := filepath.Join(root, "stage")
 
 	clock := func() time.Time { return time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC) }
@@ -62,10 +60,7 @@ func TestPublishPreservesRealSecrets(t *testing.T) {
 	pub := publish.Publisher{
 		Locker:      publish.NewFileLock(lockPath),
 		State:       store,
-		JournalPath: journalPath,
-		Backups:     publish.BackupStore{Root: backupRoot, Limit: 3},
 		ManagedRoot: sourceDir,
-		Clock:       clock,
 	}
 	builder := staging.Builder{
 		TempRoot: stageTmp,

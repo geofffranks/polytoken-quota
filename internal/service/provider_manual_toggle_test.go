@@ -9,8 +9,8 @@ package service
 // keeps its provider-only refusal.
 //
 // The suites run the REAL coordinator path — real policy loader, target
-// registry, staging builder, scripted validate runner, publisher with
-// journal/backups, and state store — against the synthetic gate fixture.
+// registry, staging builder, scripted validate runner, publisher, and state
+// store — against the synthetic gate fixture.
 
 import (
 	"context"
@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/geofffranks/polytoken-quota/internal/policy"
+	"github.com/geofffranks/polytoken-quota/internal/publish"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
 	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
@@ -189,6 +190,100 @@ func TestProviderOnlyManualDisablePublishesByteEditAndClaim(t *testing.T) {
 	}
 	if st2 := f.loadState(); st2.Revision != 8 {
 		t.Fatalf("idempotent disable bumped revision to %d", st2.Revision)
+	}
+}
+
+func TestProviderManualDisableConcurrentEditAfterClaim(t *testing.T) {
+	f := newGateFixture(t, []string{"gp"}, nil)
+	f.seedState(1, nil, nil)
+	original := f.readGlobalConfig()
+	handEdit := strings.Replace(original, "    # operator-set value\n    enabled: true", "    # operator-set value\n    enabled: false", 1) + "# independent edit\n"
+	pub := f.publisher()
+	pub.Fault = func(step string) error {
+		if step == "state-fsync" {
+			f.writeGlobalConfig(handEdit)
+		}
+		return nil
+	}
+	out := f.coordinatorWith(PublisherAdapter{Publisher: pub}).Disable(context.Background(), "gp")
+	if out.Accepted || out.Error == nil {
+		t.Fatalf("disable should refuse concurrent edit: %+v", out)
+	}
+	if got := f.readGlobalConfig(); got != handEdit {
+		t.Fatal("independent edit was overwritten")
+	}
+	if claim := f.loadState().ProviderOwnership["gp"]; claim.Owned {
+		t.Fatalf("new claim survived refusal: %+v", claim)
+	}
+}
+
+func TestProviderManualDisableRetryAfterLandedFailure(t *testing.T) {
+	f := newGateFixture(t, []string{"gp"}, nil)
+	f.seedState(1, nil, nil)
+	original := f.readGlobalConfig()
+	pub := f.publisher()
+	pub.Fault = func(step string) error {
+		if step == "state-publish" {
+			return publish.ErrInjected
+		}
+		return nil
+	}
+	out := f.coordinatorWith(PublisherAdapter{Publisher: pub}).Disable(context.Background(), "gp")
+	if out.Accepted || out.Error == nil || !f.loadState().ProviderOwnership["gp"].Owned {
+		t.Fatalf("landed failure did not retain claim: %+v", out)
+	}
+	if out = f.coordinator().Disable(context.Background(), "gp"); !out.Accepted {
+		t.Fatalf("disable retry: %+v", out)
+	}
+	if out = f.coordinator().Enable(context.Background(), "gp"); !out.Accepted {
+		t.Fatalf("enable: %+v", out)
+	}
+	if got := f.readGlobalConfig(); got != original {
+		t.Fatal("enable did not restore original bytes")
+	}
+}
+
+func TestProviderManualDisableRetryPreservesOwnedBaseline(t *testing.T) {
+	f := newGateFixture(t, []string{"gp", "pp"}, nil)
+	original := f.readGlobalConfig()
+	f.writeGlobalConfig(strings.Replace(original, "    # operator-set value\n    enabled: true", "    # operator-set value\n    enabled: false", 1))
+	claim := state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 7}
+	f.seedState(7, nil, map[string]state.ProviderOwnership{"gp": claim})
+
+	out := f.coordinator().Disable(context.Background(), "gp")
+	if !out.Accepted || out.Error != nil {
+		t.Fatalf("disable retry: %+v", out)
+	}
+	if got := f.loadState().ProviderOwnership["gp"]; got != claim {
+		t.Fatalf("claim after retry = %+v, want %+v", got, claim)
+	}
+	out = f.coordinator().Enable(context.Background(), "gp")
+	if !out.Accepted || out.Error != nil {
+		t.Fatalf("enable: %+v", out)
+	}
+	if got := f.readGlobalConfig(); got != original {
+		t.Fatalf("enable did not restore original bytes:\n%s", got)
+	}
+}
+
+func TestProviderManualDisablePreservesAutomaticClaimBaseline(t *testing.T) {
+	f := newGateFixture(t, []string{"gp", "pp"}, nil)
+	original := f.readGlobalConfig()
+	f.writeGlobalConfig(strings.Replace(original, "    # operator-set value\n    enabled: true", "    # operator-set value\n    enabled: false", 1))
+	claim := state.ProviderOwnership{BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 7}
+	f.seedState(7, nil, map[string]state.ProviderOwnership{"gp": claim})
+
+	if out := f.coordinator().Disable(context.Background(), "gp"); !out.Accepted || out.Error != nil {
+		t.Fatalf("disable: %+v", out)
+	}
+	if got := f.loadState().ProviderOwnership["gp"]; !got.BaselinePresent || !got.BaselineValue || got.Axis != state.OwnershipAxisDisabled {
+		t.Fatalf("claim after disable: %+v", got)
+	}
+	if out := f.coordinator().Enable(context.Background(), "gp"); !out.Accepted || out.Error != nil {
+		t.Fatalf("enable: %+v", out)
+	}
+	if got := f.readGlobalConfig(); got != original {
+		t.Fatalf("enable did not restore original bytes:\n%s", got)
 	}
 }
 
@@ -420,6 +515,26 @@ func TestProviderOnlyManualToggleRefusals(t *testing.T) {
 		}
 		if st := f.loadState(); st.Revision != 7 || len(st.ProviderOwnership) != 0 {
 			t.Fatalf("stale refusal mutated state: rev=%d ownership=%+v", st.Revision, st.ProviderOwnership)
+		}
+	})
+
+	t.Run("unrelated live edit during validation is preserved", func(t *testing.T) {
+		f := newGateFixture(t, []string{"gp", "pp"}, nil)
+		f.seedState(7, nil, nil)
+		edited := f.readGlobalConfig() + "\n# independent edit\n"
+		mutating := &toggleMutationRunner{gateCommandRunner: gateCommandRunner{}}
+		mutating.onValidate = func() { f.writeGlobalConfig(edited) }
+		c := f.coordinator()
+		c.Validate = ValidateRunner{Runner: validate.Runner{Binary: "polytoken", Commands: mutating}}
+		out := c.Disable(context.Background(), "gp")
+		if out.Accepted || out.Error == nil {
+			t.Fatalf("out=%+v want refusal", out)
+		}
+		if got := f.readGlobalConfig(); got != edited {
+			t.Fatalf("independent edit was overwritten: %s", got)
+		}
+		if st := f.loadState(); len(st.ProviderOwnership) != 0 {
+			t.Fatalf("refusal left ownership: %+v", st.ProviderOwnership)
 		}
 	})
 

@@ -13,8 +13,8 @@ Dir.mktmpdir('property-capture-') do |root|
     #!/usr/bin/env bash
     if [[ "$1" == env ]]; then echo go1.26.5; exit 0; fi
     printf '%s\n' "$@" > "$STUB_ARGS"
-    mkdir -p internal/publish/testdata/rapid
-    printf synthetic > internal/publish/testdata/rapid/replay.fail
+    mkdir -p internal/notice/testdata/rapid
+    printf synthetic > internal/notice/testdata/rapid/replay.fail
     exit 23
   SH
   FileUtils.chmod(0755, stub)
@@ -35,7 +35,7 @@ Dir.mktmpdir('property-capture-') do |root|
     command = manifest.lines.find { |l| l.start_with?('command=') }.delete_prefix('command=').strip
     raise 'replay lost failure exit' unless execute.call(command)[0] == 23
     args = File.readlines(env['STUB_ARGS'], chomp: true)
-    raise 'replay regex split into pipelines' unless args[args.index('-run') + 1] == 'Generated|History|ReloadAuthority|ReaderAtRename'
+    raise 'replay regex split into pipelines' unless args[args.index('-run') + 1] == 'Generated|History|ReloadAuthority'
     search = steps.find { |s| s['id'] == 'histories' }.fetch('run')
     raise 'search lost failure exit' unless execute.call(search)[0] == 23
     capture = steps.find { |s| s['name'] == 'Capture allowlisted failure inputs' }

@@ -64,12 +64,11 @@ type SourceSet struct {
 	Definitions []SourceDefinition
 }
 
-// SourceReader abstracts reading real Polytoken source files (the global config
-// plus registered project definitions). The production implementation reads from
-// the filesystem; tests supply fixtures. It performs no mutations.
+// SourceReader abstracts reading the global Polytoken configuration. The
+// production implementation reads from the filesystem; tests supply fixtures.
+// It performs no mutations.
 type SourceReader interface {
 	Global(context.Context) (SourceSet, error)
-	Projects(context.Context) ([]SourceSet, error)
 }
 
 // Drift is one managed live difference between desired intent and the observed
@@ -154,13 +153,10 @@ type offGraphRef struct {
 	Live     []string
 }
 
-// Init proposes a starter desired policy from live Polytoken sources without
-// writing anything. It discovers global managed references and baseline model
-// enablement, proposes only definitions that carry polytoken.model or
-// polytoken.fallback_models, materializes exact concrete model enumeration
-// verbatim from the source provider mappings (no implicit runtime mapping), and
-// reports any references that do not resolve as Uncovered. It performs no
-// provider-system writes and is strict create-only: persistence is the caller's job.
+// Init proposes a starter desired policy from the global configuration without
+// writing anything. It captures global chains, baseline model enablement and
+// exact concrete model enumeration, and reports unresolved chain references.
+// Persistence is the caller's job.
 func Init(ctx context.Context, r SourceReader) (Desired, ImportReport, error) {
 	d, off, err := propose(ctx, r)
 	if err != nil {
@@ -180,10 +176,8 @@ func Init(ctx context.Context, r SourceReader) (Desired, ImportReport, error) {
 // InitProviderOnly proposes the opt-in provider-only starter policy from live
 // Polytoken sources without writing anything. It enrolls the global
 // configuration's provider IDs verbatim — never model groups, model
-// enumeration, chains, or definitions — records the global root, and preserves
-// the explicitly registered project roots as id/root-only targets. Registered
-// roots come only from the reader (the registered policy), never from a scan of
-// arbitrary workspace roots. Enrolled providers start without quota
+// enumeration, chains, or definitions — and records the global root.
+// Enrolled providers start without quota
 // configuration (visible but unpollable, like an unconfigured legacy mapping);
 // operators author quota adapter configuration explicitly. Persistence is the
 // caller's job.
@@ -221,27 +215,6 @@ func InitProviderOnly(ctx context.Context, r SourceReader) (Desired, error) {
 	}
 	d.Global = Target{ID: "global", Root: global.Root, Global: true}
 
-	// Preserve explicitly registered project roots as id/root-only targets so
-	// a migration never drops a registered root (read-only global+project
-	// safety assessment keeps covering it) and never adopts an unregistered
-	// one. Roots are read through the reader's registered-projects view; there
-	// is no discovery step.
-	registered, err := r.Projects(ctx)
-	if err != nil {
-		return Desired{}, fmt.Errorf("policy: read registered project roots: %w", err)
-	}
-	sort.Slice(registered, func(i, j int) bool { return registered[i].ID < registered[j].ID })
-	seenProjects := make(map[string]bool, len(registered))
-	for _, set := range registered {
-		if set.ID == "" {
-			return Desired{}, errors.New("policy: provider-only init found a registered project without an id")
-		}
-		if seenProjects[set.ID] {
-			return Desired{}, fmt.Errorf("policy: provider-only init found registered project %q more than once", set.ID)
-		}
-		seenProjects[set.ID] = true
-		d.Projects = append(d.Projects, Target{ID: set.ID, Root: set.Root})
-	}
 	return d, nil
 }
 
@@ -288,11 +261,6 @@ func propose(ctx context.Context, r SourceReader) (Desired, []offGraphRef, error
 	if err != nil {
 		return Desired{}, nil, fmt.Errorf("policy: read global source: %w", err)
 	}
-	projects, err := r.Projects(ctx)
-	if err != nil {
-		return Desired{}, nil, fmt.Errorf("policy: read project sources: %w", err)
-	}
-
 	d := Desired{
 		Version:     supportedVersion,
 		Mode:        ModeLegacy,
@@ -314,12 +282,6 @@ func propose(ctx context.Context, r SourceReader) (Desired, []offGraphRef, error
 	gt, goff := buildTarget(global, owner)
 	d.Global = gt
 	offGraph = append(offGraph, goff...)
-	d.Projects = make([]Target, 0, len(projects))
-	for _, p := range projects {
-		t, off := buildTarget(p, owner)
-		offGraph = append(offGraph, off...)
-		d.Projects = append(d.Projects, t)
-	}
 	return d, offGraph, nil
 }
 
@@ -381,38 +343,7 @@ func buildTarget(ss SourceSet, owner map[string]MappingID) (Target, []offGraphRe
 	t.Nano, off = appendChain(off, ss.ID, "defaults.nano", "config.yaml", ss.Config.Nano, owner)
 	t.Classifier, off = appendChain(off, ss.ID, "autonomous_permission_matcher.classifier_model", "config.yaml", ss.Config.Classifier, owner)
 
-	for _, def := range ss.Definitions {
-		chain := defChain(def)
-		if len(chain) == 0 {
-			continue // polytoken block but no model field — not model-bearing
-		}
-		kept, dropped := filterChain(ss.ID, chainField(def), def.Path, chain, owner)
-		off = append(off, dropped...)
-		if len(kept) == 0 {
-			continue // entirely off-graph — uncovered, do not propose
-		}
-		t.Definitions = append(t.Definitions, Definition{Path: def.Path, Chain: kept})
-	}
 	return t, off
-}
-
-// defChain materializes a definition's live managed chain: polytoken.model first,
-// then polytoken.fallback_models.
-func defChain(def SourceDefinition) Chain {
-	var c Chain
-	if def.Model != "" {
-		c = append(c, def.Model)
-	}
-	c = append(c, def.FallbackModels...)
-	return c
-}
-
-// chainField names the managed field that contributed a definition's chain.
-func chainField(def SourceDefinition) string {
-	if def.Model != "" {
-		return "polytoken.model"
-	}
-	return "polytoken.fallback_models"
 }
 
 // filterChain keeps entries that resolve to a managed base model and reports the
@@ -624,17 +555,11 @@ func marshalDesired(d Desired) ([]byte, error) {
 	if ot := targetOut(d.Global); ot != nil {
 		doc.Global = ot
 	}
-	for _, p := range d.Projects {
-		if ot := targetOut(p); ot != nil {
-			doc.Projects = append(doc.Projects, *ot)
-		}
-	}
 	if !operationalIsZero(d.Operational) {
 		outOps := outOperational{
 			ValidationTimeout:  d.Operational.ValidationTimeout.String(),
 			LockWait:           d.Operational.LockWait.String(),
 			RecoveredRetention: d.Operational.RecoveredRetention.String(),
-			BackupCount:        d.Operational.BackupCount,
 			NoticePath:         d.Operational.NoticePath,
 		}
 		for _, a := range d.Operational.OnChange {
@@ -669,9 +594,6 @@ func targetOut(t Target) *outTarget {
 		ID: t.ID, Root: t.Root,
 		Full: t.Full, Mini: t.Mini, Nano: t.Nano, Classifier: t.Classifier,
 	}
-	for _, def := range t.Definitions {
-		ot.Definitions = append(ot.Definitions, outDefinition{Path: def.Path, Chain: def.Chain})
-	}
 	return ot
 }
 
@@ -694,7 +616,6 @@ type outDoc struct {
 	Mode        string                `yaml:"mode,omitempty"`
 	Providers   map[string]outMapping `yaml:"providers,omitempty"`
 	Global      *outTarget            `yaml:"global,omitempty"`
-	Projects    []outTarget           `yaml:"projects,omitempty"`
 	Operational *outOperational       `yaml:"operational,omitempty"`
 	Selection   *outSelection         `yaml:"selection,omitempty"`
 }
@@ -771,25 +692,18 @@ func quotaOut(q *QuotaConfig) *outQuota {
 }
 
 type outTarget struct {
-	ID          string          `yaml:"id,omitempty"`
-	Root        string          `yaml:"root,omitempty"`
-	Full        Chain           `yaml:"full,omitempty"`
-	Mini        Chain           `yaml:"mini,omitempty"`
-	Nano        Chain           `yaml:"nano,omitempty"`
-	Classifier  Chain           `yaml:"classifier,omitempty"`
-	Definitions []outDefinition `yaml:"definitions,omitempty"`
-}
-
-type outDefinition struct {
-	Path  string `yaml:"path"`
-	Chain Chain  `yaml:"chain"`
+	ID         string `yaml:"id,omitempty"`
+	Root       string `yaml:"root,omitempty"`
+	Full       Chain  `yaml:"full,omitempty"`
+	Mini       Chain  `yaml:"mini,omitempty"`
+	Nano       Chain  `yaml:"nano,omitempty"`
+	Classifier Chain  `yaml:"classifier,omitempty"`
 }
 
 type outOperational struct {
 	ValidationTimeout  string `yaml:"validation_timeout"`
 	LockWait           string `yaml:"lock_wait"`
 	RecoveredRetention string `yaml:"recovered_retention"`
-	BackupCount        int    `yaml:"backup_count"`
 	NoticePath         string `yaml:"notice_path,omitempty"`
 	// OnChange round-trips operator-configured post-commit actions; omitted
 	// entirely when empty.
@@ -804,13 +718,12 @@ type outOnChange struct {
 }
 
 // operationalIsZero reports whether every operational field is at its zero
-// value (no durations, zero backup count, no notice path, no actions). It
+// value (no durations, notice path, or actions). It
 // replaces direct struct comparison now that Operational contains a slice.
 func operationalIsZero(op Operational) bool {
 	return op.ValidationTimeout == 0 &&
 		op.LockWait == 0 &&
 		op.RecoveredRetention == 0 &&
-		op.BackupCount == 0 &&
 		op.NoticePath == "" &&
 		len(op.OnChange) == 0
 }

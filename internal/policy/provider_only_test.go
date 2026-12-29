@@ -160,7 +160,7 @@ global:
     - path: facets/reader.md
       chain: [codex/gpt-5.6-sol]
 `,
-			wantErr: `definitions are legacy fields`,
+			wantErr: `global.definitions is no longer supported`,
 		},
 		{
 			name: "project with legacy chain field",
@@ -175,7 +175,7 @@ projects:
     root: /home/user/proj
     full: [codex/gpt-5.6-sol]
 `,
-			wantErr: `field "full" is not supported in provider-only mode`,
+			wantErr: `projects is no longer supported`,
 		},
 		{
 			name: "project with definitions",
@@ -192,7 +192,7 @@ projects:
       - path: facets/reader.md
         chain: [codex/gpt-5.6-sol]
 `,
-			wantErr: `field "definitions" is not supported in provider-only mode`,
+			wantErr: `projects is no longer supported`,
 		},
 		{
 			name: "routing section",
@@ -260,10 +260,6 @@ func TestProviderOnlyLoad(t *testing.T) {
 	}
 	if len(d.Projects) != 0 {
 		t.Fatalf("projects=%d want none in provider-only mode", len(d.Projects))
-	}
-	// The resolved defaults still apply for operational settings.
-	if d.Operational.BackupCount != 1 {
-		t.Fatalf("backup_count=%d want default 1", d.Operational.BackupCount)
 	}
 }
 
@@ -423,8 +419,7 @@ global:
 }
 
 // TestLegacyPolicyStillLoads proves both legacy spellings — no mode key and
-// explicit mode: legacy — keep loading with the full legacy behavior: model
-// enumeration, chains, projects, routing and selection sections.
+// explicit mode: legacy — keep loading model enumeration and global chains.
 func TestLegacyPolicyStillLoads(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -440,13 +435,6 @@ func TestLegacyPolicyStillLoads(t *testing.T) {
     models: [codex/gpt-5.6-sol]
 global:
   full: [codex/gpt-5.6-sol]
-  definitions:
-    - path: facets/reader.md
-      chain: [codex/gpt-5.6-sol]
-projects:
-  - id: proj
-    root: /home/user/proj
-    mini: [codex/gpt-5.6-sol]
 `
 			d, err := Load(writeTemp(t, doc))
 			if err != nil {
@@ -455,7 +443,7 @@ projects:
 			if d.ProviderOnly() || d.Mode != ModeLegacy {
 				t.Fatalf("mode=%q want legacy", d.Mode)
 			}
-			if len(d.Providers["codex"].Models) != 1 || len(d.Global.Full) != 1 || len(d.Global.Definitions) != 1 || len(d.Projects) != 1 {
+			if len(d.Providers["codex"].Models) != 1 || len(d.Global.Full) != 1 || len(d.Global.Definitions) != 0 || len(d.Projects) != 0 {
 				t.Fatalf("legacy structure lost: %+v", d)
 			}
 			if d.Routing.Enabled != true {

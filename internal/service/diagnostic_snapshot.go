@@ -133,9 +133,9 @@ func (c *Coordinator) BuildDiagnosticSnapshot(_ context.Context) DiagnosticSnaps
 	snapshot.routingEnabled = desired.Routing.Enabled
 	snapshot.providerOnly = desired.ProviderOnly()
 	snapshot.revision = observed.Revision
-	snapshot.targets, snapshot.pending, snapshot.drift = projectLegacyTargets(observed)
-	snapshot.pendingTargets = projectPendingTargets(observed)
-	snapshot.pendingDetails = projectPendingDetails(observed)
+	snapshot.targets, snapshot.pending, snapshot.drift = projectLegacyTargets(observed, desired.Global.ID)
+	snapshot.pendingTargets = projectPendingTargets(observed, desired.Global.ID)
+	snapshot.pendingDetails = projectPendingDetails(observed, desired.Global.ID)
 	snapshot.legacyQuota, snapshot.problem = projectLegacyQuota(desired, observed, snapshot.asOf)
 	ranks, ranking := ComputeRanking(desired, observed, snapshot.asOf)
 	snapshot.ranks = completeRankProjection(desired, ranking.Entries)
@@ -240,10 +240,10 @@ func projectExplainRoutes(in []RouteProjection) []ExplainRouteProjection {
 	return out
 }
 
-func projectPendingTargets(observed state.State) []string {
+func projectPendingTargets(observed state.State, globalID string) []string {
 	seen := map[string]bool{}
 	for id, target := range observed.Targets {
-		if target.Pending == nil {
+		if target.Pending == nil || !state.ActiveTarget(id, globalID) {
 			continue
 		}
 		seen[sanitizepkg.Identifier(id)] = true
@@ -256,10 +256,10 @@ func projectPendingTargets(observed state.State) []string {
 	return out
 }
 
-func projectPendingDetails(observed state.State) []PendingTargetDetail {
+func projectPendingDetails(observed state.State, globalID string) []PendingTargetDetail {
 	ids := make([]string, 0, len(observed.Targets))
 	for id, target := range observed.Targets {
-		if target.Pending != nil {
+		if target.Pending != nil && state.ActiveTarget(id, globalID) {
 			ids = append(ids, id)
 		}
 	}

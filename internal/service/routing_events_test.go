@@ -198,7 +198,7 @@ func TestAppendRoutingChangeEventsNoopWhenRoutingDisabled(t *testing.T) {
 // decision baseline, and — because the spy's synthetic staging proves no file
 // change — emits no events.
 func TestQuotaCheckReconcileRecordsRoutingDecisionBaseline(t *testing.T) {
-	spy := newQuotaCheckSpy().withTargets("global", validTargetKey)
+	spy := newQuotaCheckSpy().withTargets(t, "global", validTargetKey)
 	spy.desired = routingDesired()
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 20)

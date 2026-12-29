@@ -1,13 +1,6 @@
 package reconcile
 
-// pq-m4k8: a chain entry whose baseline enabled flag is false is unusable.
-// Polytoken's subagent registry rejects any reference to a disabled model
-// (contract fixture disabled-fallback: config validate passes, doctor fails),
-// so a chain that survives with a baseline-disabled model produces a candidate
-// that can never validate: Build writes the reference into the definition file
-// while writing enabled=false for the same model into the config's models
-// block. Baseline-disabled models must therefore drop from chains exactly like
-// mode-disabled mappings.
+// Baseline-disabled models are excluded from global chains.
 
 import (
 	"errors"
@@ -31,7 +24,7 @@ func TestBaselineDisabledRemovedFromChains(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := chainEdit(t, p, "agent.md")
+	got := chainOrder(t, d, s, target, nil, p)
 	want := []string{"a/x", "c/x"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got=%v want=%v", got, want)

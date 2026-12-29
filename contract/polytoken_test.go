@@ -103,17 +103,16 @@ func polyRun(t *testing.T, bin string, env []string, configDir, workDir string, 
 	return string(out), code
 }
 
-// staged builds a complete standalone staging root from the global and (optional)
-// project fixture layers, applies the plan edits in staging only, and returns the
-// candidate. The caller cleans it up.
-func staged(t *testing.T, globalDir, projectDir string, plan reconcile.Plan, res target.Resolved) staging.Candidate {
+// staged builds a complete standalone staging root from the global fixture and
+// applies the plan edits in staging only. The caller cleans it up.
+func staged(t *testing.T, globalDir string, plan reconcile.Plan, res target.Resolved) staging.Candidate {
 	t.Helper()
 	b := staging.Builder{
 		TempRoot: t.TempDir(),
 		AuthMode: staging.AuthInert,
 		Sources:  staging.FSMaterializer{GlobalDir: globalDir},
 	}
-	c, err := b.Build(context.Background(), res, plan, nil)
+	c, err := b.Build(context.Background(), res, plan)
 	if err != nil {
 		t.Fatalf("staging build: %v", err)
 	}
@@ -156,7 +155,6 @@ func runCompleteRootCases(t *testing.T, bin string) {
 	}{
 		{"disabled-fallback", testDisabledFallback},
 		{"valid-candidate", testValidCandidate},
-		{"layered-root", testLayeredRoot},
 		{"neutral-isolation", testNeutralIsolation},
 		{"timeout", testTimeout},
 	}
@@ -202,7 +200,7 @@ func testDisabledFallback(t *testing.T, bin string) {
 	plan := reconcile.Plan{TargetID: "global", Edits: []reconcile.FieldEdit{
 		{File: "subagents/global.md", Path: []string{"polytoken", "fallback_models"}, Sequence: []string{"glm"}},
 	}}
-	c := staged(t, res.CanonicalRoot, "", plan, res)
+	c := staged(t, res.CanonicalRoot, plan, res)
 	// config validate passes (syntactically valid config).
 	if code := runCommand(t, bin, env, c, work, "config", "validate"); code != 0 {
 		t.Fatalf("disabled-fallback: config validate should pass, got exit %d", code)
@@ -234,7 +232,7 @@ func testValidCandidate(t *testing.T, bin string) {
 	work := t.TempDir()
 	env := isolateEnv(t, work)
 	// A no-op plan: keep the valid candidate intact.
-	c := staged(t, globalDir, "", reconcile.Plan{TargetID: "global"}, res)
+	c := staged(t, globalDir, reconcile.Plan{TargetID: "global"}, res)
 	if code := runCommand(t, bin, env, c, work, "config", "validate"); code != 0 {
 		t.Fatalf("valid-candidate: config validate failed, exit %d", code)
 	}
@@ -252,51 +250,17 @@ func testValidCandidate(t *testing.T, bin string) {
 	}
 }
 
-// --- layered-root -----------------------------------------------------------
-
-// testLayeredRoot proves complete global/project folding and candidate-local
-// definition resolution: the merged config reflects the project override, and
-// the candidate resolves the project's definition.
-func testLayeredRoot(t *testing.T, bin string) {
-	globalDir := absFixture(t, "live", "global")
-	projectDir := absFixture(t, "live", "project", ".polytoken")
-	res := target.Resolved{
-		ID:            "project",
-		CanonicalRoot: projectDir,
-		Global:        false,
-	}
-	work := t.TempDir()
-	env := isolateEnv(t, work)
-	plan := reconcile.Plan{TargetID: "project", Edits: []reconcile.FieldEdit{
-		{File: "subagents/project.md", Path: []string{"polytoken", "model"}, Scalar: strPtrContract("sol")},
-	}}
-	c := staged(t, globalDir, projectDir, plan, res)
-	// The folded config resolves both providers.
-	if code := runCommand(t, bin, env, c, work, "config", "validate"); code != 0 {
-		t.Fatalf("layered-root: config validate failed, exit %d", code)
-	}
-	// The candidate-local project definition is present in staging.
-	if _, err := os.Stat(filepath.Join(c.ConfigDir, "subagents", "project.md")); err != nil {
-		t.Fatalf("layered-root: candidate-local project definition missing: %v", err)
-	}
-}
-
 // --- neutral-isolation ------------------------------------------------------
 
 // testNeutralIsolation proves conflicting live project config/definitions
 // cannot affect candidate validation through the neutral working directory.
 func testNeutralIsolation(t *testing.T, bin string) {
 	globalDir := absFixture(t, "live", "global")
-	projectDir := absFixture(t, "live", "project", ".polytoken")
 	conflictingDir := absFixture(t, "live", "conflicting")
-	res := target.Resolved{
-		ID:            "project",
-		CanonicalRoot: projectDir,
-		Global:        false,
-	}
+	res := target.Resolved{ID: "global", CanonicalRoot: globalDir, Global: true}
 	work := t.TempDir()
 	env := isolateEnv(t, work)
-	c := staged(t, globalDir, projectDir, reconcile.Plan{TargetID: "project"}, res)
+	c := staged(t, globalDir, reconcile.Plan{TargetID: "global"}, res)
 	// Validation succeeds despite a conflicting live project existing.
 	if code := runCommand(t, bin, env, c, work, "config", "validate"); code != 0 {
 		t.Fatalf("neutral-isolation: config validate failed, exit %d", code)
@@ -326,7 +290,7 @@ func testTimeout(t *testing.T, bin string) {
 	}
 	// Snapshot the live fixture before any validation.
 	liveBefore, _ := os.ReadFile(filepath.Join(globalDir, "config.yaml"))
-	c := staged(t, globalDir, "", reconcile.Plan{TargetID: "global"}, res)
+	c := staged(t, globalDir, reconcile.Plan{TargetID: "global"}, res)
 	work := t.TempDir()
 	env := isolateEnv(t, work)
 	// Run doctor under an immediate deadline to force a timeout/kill.
@@ -381,7 +345,7 @@ func TestPolytokenContractCatalogProviderConfigValidate(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(globalDir, "config.yaml"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := staged(t, globalDir, "", reconcile.Plan{}, target.Resolved{ID: "global", Global: true})
+	c := staged(t, globalDir, reconcile.Plan{}, target.Resolved{ID: "global", Global: true})
 
 	// Staging must preserve the catalog provider auth reference and report it.
 	data, err := os.ReadFile(filepath.Join(c.ConfigDir, "config.yaml"))

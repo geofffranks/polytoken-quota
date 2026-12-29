@@ -5,7 +5,7 @@ package service
 // providers.<id>.enabled managed field on the registered global target — the
 // same managed field the automatic provider gate edits — through the same
 // stage/validate/publish machinery: a real staging candidate, the bounded
-// validation run, the single journaled global transaction, and the same
+// validation run, the single global publication, and the same
 // ownership claim/release semantics the gate uses for its durable disabled
 // axis. A manual disable records the durable manual-disable state axis and a
 // disabled-axis ownership claim holding the operator's pre-toggle baseline, so
@@ -20,7 +20,9 @@ package service
 // never publishes over an operator edit it did not plan against.
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -105,12 +107,18 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	case txDisable:
 		// Claim exactly as the gate's durable disabled axis would: the
 		// operator's pre-toggle shape is the recorded baseline.
-		ownership[in.Provider] = state.ProviderOwnership{
-			BaselinePresent: present,
-			BaselineValue:   value,
-			Owned:           true,
-			Axis:            state.OwnershipAxisDisabled,
-			EngagedRevision: revision,
+		baselinePresent, baselineValue := present, value
+		if hasRecord && record.Owned {
+			baselinePresent, baselineValue = record.BaselinePresent, record.BaselineValue
+		}
+		if !hasRecord || !record.Owned || record.Axis != state.OwnershipAxisDisabled {
+			ownership[in.Provider] = state.ProviderOwnership{
+				BaselinePresent: baselinePresent,
+				BaselineValue:   baselineValue,
+				Owned:           true,
+				Axis:            state.OwnershipAxisDisabled,
+				EngagedRevision: revision,
+			}
 		}
 	case txEnable:
 		delete(ownership, in.Provider)
@@ -121,10 +129,11 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	timeout := c.validationTimeout(desired)
 
 	c.step("stage-provider-toggle")
-	candidate, stageErr := c.Stage.Stage(ctx, global.Resolved, plan, nil)
+	candidate, stageErr := c.Stage.Stage(ctx, global.Resolved, plan)
 	if stageErr != nil {
 		return Outcome{Accepted: false, Error: fmt.Errorf("service: stage provider %s toggle for target %s: %w", toggleVerb(kind), sanitizeFailure(targetID(global)), stageErr)}
 	}
+	defer candidate.Cleanup()
 	validation := c.Validate.Validate(ctx, candidate, timeout)
 	if !validation.StartupValid {
 		_ = candidate.Cleanup()
@@ -145,6 +154,10 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	if err != nil {
 		_ = candidate.Cleanup()
 		return Outcome{Accepted: false, Error: fmt.Errorf("service: re-read registered global configuration: %w", err)}
+	}
+	if !bytes.Equal(raw, fresh) || candidate.SourceConfigHash != sha256.Sum256(raw) {
+		_ = candidate.Cleanup()
+		return Outcome{Accepted: false, Error: errors.New("service: registered global configuration changed during validation; no provider field was changed")}
 	}
 	if err := providerToggleInputCurrent(fresh, in.Provider, present, value); err != nil {
 		_ = candidate.Cleanup()
@@ -182,16 +195,13 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 		[]policyProviderEdit{{id: in.Provider, enabled: enabled[in.Provider], reason: reason}},
 	)
 
-	tx, err := c.buildTransaction(observed, next, global, plan, candidate, prep)
-	tx.ProviderNoticeSet = true
-	tx.ProviderNotice = next.PendingProviderNotice
+	tx, err := c.buildTransaction(observed, next, global, plan, candidate, sha256.Sum256(raw))
 	if err != nil {
 		_ = candidate.Cleanup()
 		return Outcome{Accepted: false, Error: fmt.Errorf("service: prepare provider %s toggle publication: %w", toggleVerb(kind), err)}
 	}
 	// ApplyUnderLock: the Coordinator already holds the transaction lock; the
 	// publisher must NOT re-acquire it (flock LOCK_EX is not re-entrant).
-	c.applyBackupRetention(desired.Operational.BackupCount)
 	if _, err := c.Publish.ApplyUnderLock(ctx, tx); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: revision, Error: fmt.Errorf("service: publish provider %s toggle: %w", toggleVerb(kind), err)}
 	}

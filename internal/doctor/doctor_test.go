@@ -98,27 +98,6 @@ func (s liveValidatorStub) Findings(context.Context) []Finding {
 	return out
 }
 
-type publishInspectorStub struct{ conds map[string]bool }
-
-func (s publishInspectorStub) Findings(context.Context) []Finding {
-	var out []Finding
-	if s.conds["journal"] {
-		out = append(out, Finding{
-			Code: "journal-incomplete", Severity: Warning,
-			Message:     "an apply journal is incomplete and needs recovery",
-			Remediation: "run reconcile to roll forward or restore",
-		})
-	}
-	if s.conds["permission"] {
-		out = append(out, Finding{
-			Code: "permission", Severity: Warning,
-			Message:     "a backup or utility-root permission issue was detected",
-			Remediation: "check directory and file permissions",
-		})
-	}
-	return out
-}
-
 // noopInspector contributes no findings.
 type noopInspector struct{}
 
@@ -166,7 +145,6 @@ func doctorFixture(t *testing.T, conditions ...string) Dependencies {
 		Policy:    policyInspectorStub{conds},
 		Targets:   targetInspectorStub{conds},
 		Validator: liveValidatorStub{conds},
-		Publisher: publishInspectorStub{conds},
 		Observed:  observed,
 		Now:       now,
 	}
@@ -193,7 +171,6 @@ func recoveredOnlyFixture(t *testing.T, resolvedAt time.Time, retention time.Dur
 		Policy:             noopInspector{},
 		Targets:            noopInspector{},
 		Validator:          noopInspector{},
-		Publisher:          noopInspector{},
 		Observed:           observed,
 		RecoveredRetention: retention,
 		Now:                now,
@@ -336,13 +313,12 @@ func TestLegacyQuotaAdapterKeyDetection(t *testing.T) {
 func TestDoctorFindingsAndPersistedErrorFields(t *testing.T) {
 	r := Run(context.Background(), doctorFixture(t,
 		"schema", "ambiguous", "stale", "uncovered", "drift", "empty",
-		"provider-loss", "invalid-live", "symlink", "journal", "permission", "pending"))
+		"provider-loss", "invalid-live", "symlink", "pending"))
 	codes := findingCodes(r)
 	for _, want := range []string{
 		"policy-schema", "mapping-ambiguous", "enumeration-stale",
 		"model-uncovered", "managed-drift", "empty-chain", "provider-loss",
-		"config-invalid", "definition-symlink", "journal-incomplete",
-		"permission", "target-pending",
+		"config-invalid", "definition-symlink", "target-pending",
 	} {
 		if !slices.Contains(codes, want) {
 			t.Errorf("missing %s in %v", want, codes)
@@ -407,6 +383,16 @@ func TestRecoveredRetentionExpiredAbsent(t *testing.T) {
 
 // TestPendingTargetIsActionable proves a pending target makes the report
 // actionable so doctor exits nonzero.
+func TestStaleProjectPendingIsIgnored(t *testing.T) {
+	observed := state.State{Targets: map[string]state.TargetState{
+		"old-project": {Pending: &state.ApplyFailure{Stage: "publish"}},
+	}}
+	report := Run(context.Background(), Dependencies{Observed: observed, Now: time.Now})
+	if slices.Contains(findingCodes(report), "target-pending") {
+		t.Fatalf("stale project surfaced as pending: %+v", report.Findings)
+	}
+}
+
 func TestPendingTargetIsActionable(t *testing.T) {
 	r := Run(context.Background(), doctorFixture(t, "pending"))
 	if !r.Actionable() {
@@ -538,7 +524,7 @@ func TestQuotaFindingsSuspendedGate(t *testing.T) {
 		Supported:          true,
 		QuotaGateSuspended: true,
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 1 || findings[0].Code != "quota-gate-suspended" || findings[0].Severity != Info {
 		t.Fatalf("findings=%+v", findings)
 	}
@@ -548,7 +534,7 @@ func TestQuotaFindingsSuspendedGate(t *testing.T) {
 
 	// A non-suspended probe stays finding-free on healthy evidence.
 	probes[0].QuotaGateSuspended = false
-	if findings := QuotaFindings(probes, false, now); len(findings) != 0 {
+	if findings := QuotaFindings(probes, now); len(findings) != 0 {
 		t.Fatalf("findings=%+v, want none without the suspension", findings)
 	}
 }
@@ -566,7 +552,7 @@ func TestQuotaFindingsWindowedOveragePreservesCondition(t *testing.T) {
 	findings := QuotaFindings([]QuotaProbe{{
 		Provider: "neuralwatt", HasQuotaConfig: true, FreshnessTTL: time.Hour,
 		Snapshot: snap, Supported: true,
-	}}, false, now)
+	}}, now)
 	if len(findings) != 1 || findings[0].Code != "quota-condition" || findings[0].Severity != Info {
 		t.Fatalf("findings=%+v, want one condition finding", findings)
 	}
@@ -585,7 +571,7 @@ func TestQuotaFindingsStaleSnapshot(t *testing.T) {
 		Snapshot:       freshSnapshot(quota.SourceFresh, checked),
 		Supported:      true,
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 1 || findings[0].Code != "quota-stale-snapshot" || findings[0].Severity != Warning {
 		t.Fatalf("findings=%+v", findings)
 	}
@@ -605,7 +591,7 @@ func TestQuotaFindingsPartialData(t *testing.T) {
 		Snapshot:       freshSnapshot(quota.SourcePartial, now),
 		Supported:      true,
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 1 || findings[0].Code != "quota-partial" || findings[0].Severity != Info {
 		t.Fatalf("findings=%+v", findings)
 	}
@@ -620,7 +606,7 @@ func TestQuotaFindingsFreshUnusableSnapshotIsActionable(t *testing.T) {
 		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaAvailable, Windows: []quota.QuotaWindow{{Name: "daily"}}},
 		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnknown, Windows: []quota.QuotaWindow{{Name: "daily", UsagePercent: ptrFloat(20)}}},
 	} {
-		findings := QuotaFindings([]QuotaProbe{{Provider: "codex", HasQuotaConfig: true, FreshnessTTL: time.Hour, Snapshot: snap, Supported: true}}, false, now)
+		findings := QuotaFindings([]QuotaProbe{{Provider: "codex", HasQuotaConfig: true, FreshnessTTL: time.Hour, Snapshot: snap, Supported: true}}, now)
 		if len(findings) != 1 || findings[0].Severity != Warning {
 			t.Fatalf("snapshot=%+v findings=%+v, want one warning", snap, findings)
 		}
@@ -640,7 +626,7 @@ func TestQuotaFindingsKnownOutOfQuotaSuppressesUnusable(t *testing.T) {
 	findings := QuotaFindings([]QuotaProbe{{
 		Provider: "neuralwatt", HasQuotaConfig: true, FreshnessTTL: time.Hour,
 		Snapshot: snap, Supported: true,
-	}}, false, now)
+	}}, now)
 	if len(findings) != 1 || findings[0].Code != "quota-condition" || findings[0].Severity != Info {
 		t.Fatalf("findings=%+v, want one quota-condition info finding", findings)
 	}
@@ -659,7 +645,7 @@ func TestQuotaFindingsGenuinelyUnusableStillWarns(t *testing.T) {
 		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnavailable},
 		{MappingID: "codex", CheckedAt: now, Status: quota.SourceFresh, Availability: quota.QuotaUnknown},
 	} {
-		findings := QuotaFindings([]QuotaProbe{{Provider: "codex", HasQuotaConfig: true, FreshnessTTL: time.Hour, Snapshot: snap, Supported: true}}, false, now)
+		findings := QuotaFindings([]QuotaProbe{{Provider: "codex", HasQuotaConfig: true, FreshnessTTL: time.Hour, Snapshot: snap, Supported: true}}, now)
 		if len(findings) != 1 || findings[0].Code != "quota-unusable" || findings[0].Severity != Warning {
 			t.Fatalf("snapshot=%+v findings=%+v, want one quota-unusable warning", snap, findings)
 		}
@@ -676,7 +662,7 @@ func TestQuotaFindingsUnsupportedAdapter(t *testing.T) {
 		Supported:      false,
 		SupportReason:  "provider zai contract evidence is incomplete; record complete evidence",
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 1 || findings[0].Code != "quota-adapter-unsupported" || findings[0].Severity != Warning {
 		t.Fatalf("findings=%+v", findings)
 	}
@@ -698,23 +684,11 @@ func TestQuotaFindingsFailedAttempt(t *testing.T) {
 			Error:  "codex: server error (HTTP 503)",
 		},
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 1 || findings[0].Code != "quota-attempt-failed" || findings[0].Severity != Warning {
 		t.Fatalf("findings=%+v", findings)
 	}
 	if !strings.Contains(findings[0].Message, "HTTP 503") {
-		t.Fatalf("message=%q", findings[0].Message)
-	}
-}
-
-// TestQuotaFindingsReconcilePending verifies the pending-reconcile flag produces
-// a warning finding.
-func TestQuotaFindingsReconcilePending(t *testing.T) {
-	findings := QuotaFindings(nil, true, time.Now())
-	if len(findings) != 1 || findings[0].Code != "quota-reconcile-pending" || findings[0].Severity != Warning {
-		t.Fatalf("findings=%+v", findings)
-	}
-	if !strings.Contains(findings[0].Message, "interrupted") {
 		t.Fatalf("message=%q", findings[0].Message)
 	}
 }
@@ -731,7 +705,7 @@ func TestQuotaFindingsSanitized(t *testing.T) {
 			Error:  "bearer sk-secret-token-here api_key=sk-live-1234567890wxyz",
 		},
 	}}
-	findings := QuotaFindings(probes, false, time.Now())
+	findings := QuotaFindings(probes, time.Now())
 	for _, f := range findings {
 		for _, secret := range []string{"sk-secret-token-here", "sk-live-1234567890wxyz"} {
 			if strings.Contains(f.Message, secret) {
@@ -753,7 +727,7 @@ func TestQuotaFindingsHealthyProviderNoFinding(t *testing.T) {
 		Supported:      true,
 		Attempt:        freshSnapshot(quota.SourceFresh, now),
 	}}
-	findings := QuotaFindings(probes, false, now)
+	findings := QuotaFindings(probes, now)
 	if len(findings) != 0 {
 		t.Fatalf("healthy provider produced findings: %+v", findings)
 	}

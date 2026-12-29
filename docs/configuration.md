@@ -22,18 +22,17 @@ global:
 The `mode` key selects the policy grammar. It is optional:
 
 - **Legacy** (no `mode` key, or `mode: legacy`): the full grammar documented on
-  this page — provider mappings enumerate concrete `models`, targets carry
-  desired chains (`full`/`mini`/`nano`/`classifier`) and `definitions`, and
-  quota may reorder chains when `routing` is enabled.
+  this page — provider mappings enumerate concrete `models`, the global target
+  carries desired chains (`full`/`mini`/`nano`/`classifier`), and quota may
+  reorder chains when `routing` is enabled.
 
   One legacy exception: when the target's configuration uses `modelgroups` — a
-  top-level `modelgroups` key in the global `config.yaml` or any registered
-  project layer's `config.yaml` — Polytoken rejects any candidate that combines
+  top-level `modelgroups` key in the global `config.yaml` — Polytoken rejects any candidate that combines
   a legacy tier default with an explicit model-group definition. Reconcile then
   leaves the tier defaults (`defaults.full`/`mini`/`nano` and the classifier
   pin, including routing-driven reorders of them) unwritten and operator-owned,
   reporting each skipped field under `reconcile --verbose`;
-  `models.*.enabled` and facet/subagent fields are still managed. A
+  `models.*.enabled` fields are still managed. A
   configuration without `modelgroups` anywhere is written exactly as before.
 - **`mode: provider-only`** (strictly opt-in): quota tracks enrolled Polytoken
   provider IDs and never edits models, chains, or definitions. Every other key
@@ -95,14 +94,8 @@ retained in their authored positions.
   side effects of carrying a quota section.
 - `global.root` is required: it is the single configuration root the
   provider-only policy targets.
-- `projects` entries register additional roots with exactly `id` and `root` —
-  the same registration grammar as legacy mode, and a first-class part of the
-  provider-only gate: every registered root's composed candidate is staged and
-  validated (config validate + doctor) before a disable publishes. Legacy
-  project FIELDS are
-  rejected in provider-only mode: a project entry carrying anything beyond
-  `id` and `root` (for example `full`/`mini`/`nano`/`classifier` chains or
-  `definitions`) fails to load.
+- Non-empty `projects` and `global.definitions` are rejected in either mode.
+  Remove them from an existing policy; `projects: []` remains accepted.
 - Legacy fields are **rejected** in provider-only mode, and the file fails to
   load: `models` under a provider, `full`/`mini`/`nano`/`classifier` chains and
   `definitions` on a target, and the top-level `routing` and `selection`
@@ -120,9 +113,9 @@ retained in their authored positions.
 | `check` | Polls enrolled, adapter-configured providers as usual. |
 | `check --reconcile` | Poll and apply provider-only gating to enrolled global providers after the signal gate and staged validation pass. |
 | `reconcile` | Apply provider-only gating without polling; provider state comes from the latest saved evidence. Supports `--dry-run`, `--keep-staging` (dry-run only), and `--verbose`. |
-| `routing enable/disable <mapping-id>` | Maintained: writes the enrolled provider's `providers.<id>.enabled` field on the registered global target (staged, validated, and journaled like the automatic gate) and records/releases the durable manual-disable claim. A manual toggle survives later reconcile passes. Manual toggles override `keep_enabled` and `quota_gate`: an explicit operator action may disable a provider the automatic gate spares. |
+| `routing enable/disable <mapping-id>` | Maintained: writes the enrolled provider's `providers.<id>.enabled` field on the registered global target (staged and validated like the automatic gate) and records/releases the durable manual-disable claim. A manual toggle survives later reconcile passes. Manual toggles override `keep_enabled` and `quota_gate`: an explicit operator action may disable a provider the automatic gate spares. |
 | `routing reset` | Unsupported: clearing every manual disable has no provider-only meaning; enable providers individually with `routing enable <provider>`. |
-| `doctor` | Maintained: policy schema, state, publication/journal, and quota findings work; no chain findings exist. |
+| `doctor` | Maintained: policy schema, state, and quota findings work; no chain findings exist. |
 | `history` | Maintained: state history is independent of the policy mode. |
 | `select`, `select-eval` | Unsupported: model selection projects managed chains, which a provider-only policy does not define. |
 | `install-hook` / `notice-hook` | Maintained: hook installation and the notice path are mode-independent. |
@@ -132,21 +125,18 @@ retained in their authored positions.
 `init --provider-only --force` over an existing legacy policy is a migration:
 
 - The operator-authored `operational` section (timeouts, notice path,
-  `on_change` actions, backup retention) is carried into the new policy.
+  `on_change` actions) is carried into the new policy.
 - The replaced legacy policy file is preserved at
   `desired.yaml.before-provider-only` next to the original.
 - The migration preview — printed by the command, and available in advance
   via `init --provider-only --preview` — reports:
   - the provider IDs the new policy enrolls and the global root it targets;
   - every legacy quota-authored edit that **persists as operator-owned**:
-    previously managed `defaults.full`/`mini`/`nano`/`classifier` chains,
-    definition chains, and `models.*` enablement stay in your Polytoken
+    previously managed `defaults.full`/`mini`/`nano`/`classifier` chains
+    and `models.*` enablement stay in your Polytoken
     configuration exactly as quota left them. Provider-only quota never
     removes or rewrites those edits; they are yours to change or revert.
-  - the managed-file backup root and apply journal paths (with whether files
-    exist there yet) and the preserved policy path;
-  - rollback guidance (restore the preserved policy file, or restore a
-    managed-file backup, and rerun `init` without `--provider-only`).
+  - the preserved policy path.
 - The migration only replaces the quota policy file. Polytoken configuration
   bytes are never touched.
 
@@ -306,43 +296,16 @@ selection:
 
 Only the runtime process environment's `TYPESAFE_API_KEY` supplies the credential, immediately before an enabled remote call. There is no key or endpoint field. Do not place the key in the validation subprocess environment file; it is excluded from that forwarding path. The fixed endpoint is `https://api.typesafe.ai/v1/systemone`. Explicit `--difficulty` needs neither consent nor a credential and does not read stdin. See [selection](selection.md) for disclosure limits, retention caveats, strict candidate policy and the separately authorized live evaluation gate.
 
-## `global` and `projects`
+## `global`
 
-`global` describes the global Polytoken configuration root; each entry in
-`projects` registers an additional target. A project root is never
-discovered or adopted unless it is listed.
+`global` describes the sole Polytoken configuration target. Its `root` is the
+configuration directory (for example `~/.config/polytoken`). In legacy mode,
+`full`, `mini`, `nano`, and `classifier` specify optional default chains;
+each entry must resolve to a model owned by a mapping. Reasoning suffixes such
+as `codex/gpt-5(medium)` are allowed. Other configuration is preserved.
 
-In provider-only mode `projects` entries carry exactly `id` and `root`:
-
-```yaml
-version: 1
-mode: provider-only
-providers:
-  codex:
-    keep_enabled: true
-  zai: {}
-global:
-  root: /home/user/.config/polytoken
-projects:
-  - id: web-app
-    root: /home/user/src/web-app
-  - id: cli-tool
-    root: /home/user/src/cli-tool/.polytoken
-```
-
-Each registered root's composed candidate is staged and validated (config
-validate + doctor) before a disable publishes; register every root whose
-configuration must be validated before the gate changes provider state.
-
-| Field | Set it | Meaning |
-|-------|-------|---------|
-| `root` | always | Configuration root for the target. The global root is the Polytoken configuration directory (for example `~/.config/polytoken`). A project root may be the project directory: when the root itself holds no `config.yaml`, its `.polytoken` subdirectory is used as the configuration root automatically. A root with neither is rejected with a clear error. |
-| `id` | projects | Target identifier used in output. |
-| `full`, `mini`, `nano`, `classifier` | when you want default chains | Default chains for the target. Every entry must resolve to a model some mapping owns; reasoning suffixes like `codex/gpt-5(medium)` are allowed. |
-| `definitions` | when managing facet/subagent files | Managed files. Each entry has `path` (relative to the target's configuration root, so a project registered at its project directory needs no `.polytoken/` prefix) and `chain`, validated like the default chains. |
-
-Only the enumerated chains and definition fields are managed; everything
-else in those files is preserved byte-for-byte.
+Non-empty `projects` and `global.definitions` are no longer supported in either
+mode and must be removed from existing policies. An empty `projects: []` loads.
 
 ## `routing`
 
@@ -375,12 +338,11 @@ valid.
 | `validation_timeout` | `30s` | Budget for validating a staged reconcile candidate. |
 | `lock_wait` | `10s` | How long to wait for the state mutation lock. |
 | `recovered_retention` | `168h` | How long recovered-error history is kept. |
-| `backup_count` | `1` | Per-file pre-apply backups of managed files retained. Default 1; minimum 1; pruned oldest-first as files change. |
+| `backup_count` | ignored | Accepted for compatibility with existing policies; no backups are created or rotated. |
 | `notice_path` | `~/.local/polytoken-quota/notice.json` | Where the reconciliation notice is published. The path must be visible inside agent containers for the in-session hook to converge (bind-mount it at the same path, or point it at an already-shared location). |
 | `on_change` | none | Opt-in host-side actions run after a committed revision changed managed fields (see below). |
 
-Durations are Go duration strings (`30s`, `10m`, `168h`) and must be
-positive; a negative or zero `backup_count` is rejected at load.
+Durations are Go duration strings (`30s`, `10m`, `168h`) and must be positive.
 
 ### `on_change`
 
@@ -431,7 +393,7 @@ route projections:
 ```
 
 It is published only after a committed provider-field change; failed
-validation, recovery without a new edit, and no-edit reconciliation do not
+validation and no-edit reconciliation do not
 produce a change notice. The existing schema-v1 route payload below is retained
 for legacy policies.
 
@@ -450,14 +412,6 @@ for legacy policies.
         {"name": "mini", "models": ["minime/gemma-3-27b"]}
       ],
       "changed_fields": [["defaults", "full"]]
-    },
-    {
-      "id": "work-api",
-      "kind": "definition",
-      "file": "subagents/work-api.md",
-      "facet": "work-api",
-      "chain": ["codex/gpt-5.6-luna", "zai/glm-4.6"],
-      "changed_fields": [["polytoken", "model"]]
     }
   ],
   "disabled_models": ["zai/glm-5.2"]
@@ -472,11 +426,9 @@ Payload fields:
 | `revision` | The committed ptq state revision that caused the notice. |
 | `published_at` | UTC publication timestamp in RFC 3339 format. |
 | `routing_enabled` | Whether quota-based routing was enabled for the revision. |
-| `targets` | Changed/effective model facts for the global target and managed definition targets. |
+| `targets` | Changed/effective model facts for the global target. |
 | `targets[].chains` | Global named chains such as `full`, `mini`, and `nano`. Each model is a Polytoken registry key; `null` means ptq could not resolve the model to a registry key. |
-| `targets[].chain` | Effective chain for a managed definition target. |
 | `targets[].changed_fields` | Managed key paths changed in the revision. Values are never included. |
-| `targets[].facet` | Definition facet name when ptq can derive it from the managed definition path. |
 | `disabled_models` | The standing set of models whose mapped provider is currently disabled, not merely models disabled by this particular revision. |
 
 The notice is written only after a committed reconciliation changes at least

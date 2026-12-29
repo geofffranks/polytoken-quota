@@ -40,11 +40,8 @@ func sliceEq(got []string, want ...string) bool {
 	return true
 }
 
-// TestLoadSyntheticFixture is the Task 4 schema happy path: version, explicit
-// single top-level provider mapping keyed by provider ID with exact concrete model
-// enumeration, the
-// global target with chains, a registered project, a suffixed definition chain
-// that resolves to a managed base, and operational bounds.
+// TestLoadSyntheticFixture covers concrete provider models, global chains and
+// operational settings in a compatible legacy policy.
 func TestLoadSyntheticFixture(t *testing.T) {
 	d, err := Load("testdata/synthetic_desired.yaml")
 	if err != nil {
@@ -79,21 +76,9 @@ func TestLoadSyntheticFixture(t *testing.T) {
 	if !sliceEq(d.Global.Classifier, "codex/gpt-5.6-sol") {
 		t.Fatalf("global.classifier=%v", d.Global.Classifier)
 	}
-	if len(d.Global.Definitions) != 1 || d.Global.Definitions[0].Path != "agents/research.md" {
-		t.Fatalf("global.definitions=%+v", d.Global.Definitions)
-	}
-	// The suffixed entry must have resolved to its managed base at load time;
-	// the exact spelling is preserved on the chain.
-	if !sliceEq(d.Global.Definitions[0].Chain, "codex/gpt-5.6-sol(medium)", "zai/glm-5.2") {
-		t.Fatalf("definition chain=%v", d.Global.Definitions[0].Chain)
-	}
-	if len(d.Projects) != 1 || d.Projects[0].ID != "demo" || d.Projects[0].Global {
-		t.Fatalf("projects=%+v", d.Projects)
-	}
 	if d.Operational.ValidationTimeout != 30*time.Second ||
 		d.Operational.LockWait != 10*time.Second ||
-		d.Operational.RecoveredRetention != 168*time.Hour ||
-		d.Operational.BackupCount != 5 {
+		d.Operational.RecoveredRetention != 168*time.Hour {
 		t.Fatalf("operational=%+v", d.Operational)
 	}
 }
@@ -144,8 +129,6 @@ func TestLoadRequiresConcreteUnambiguousModels(t *testing.T) {
 		{"duplicate within mapping", "version: 1\nproviders: {a: {models: [codex/m, codex/m]}}", "duplicate"},
 		{"non-concrete glob", "version: 1\nproviders: {a: {models: [codex/*]}}", "non-concrete"},
 		{"unsupported version", "version: 2\nproviders: {a: {models: [codex/m]}}", "version"},
-		{"unresolved project chain", "version: 1\nproviders: {a: {models: [codex/m]}}\nprojects: [{id: p, full: [codex/missing]}]", "unresolved"},
-		{"unresolved definition chain", "version: 1\nproviders: {a: {models: [codex/m]}}\nglobal: {definitions: [{path: a.md, chain: [codex/ghost]}]}", "unresolved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Load(writeTemp(t, tc.yaml))
@@ -195,9 +178,7 @@ func TestResolveModel(t *testing.T) {
 	}
 }
 
-// TestLoadOperationalBounds proves operational durations must be positive and the
-// backup count must be at least one, while an omitted section falls back to sane
-// defaults.
+// TestLoadOperationalBounds checks duration bounds and legacy backup-key compatibility.
 func TestLoadOperationalBounds(t *testing.T) {
 	t.Run("zero timeout rejected", func(t *testing.T) {
 		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {validation_timeout: 0s}"
@@ -205,39 +186,11 @@ func TestLoadOperationalBounds(t *testing.T) {
 			t.Fatal("accepted zero timeout")
 		}
 	})
-	t.Run("zero backup count rejected", func(t *testing.T) {
-		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {backup_count: 0}"
-		if _, err := Load(writeTemp(t, yaml)); err == nil {
-			t.Fatal("accepted zero backup count")
-		}
-	})
-	t.Run("backup count omitted in partial section defaults to 1", func(t *testing.T) {
-		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {validation_timeout: 60s}"
+	t.Run("legacy backup count ignored", func(t *testing.T) {
+		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {backup_count: 5, validation_timeout: 60s}"
 		d, err := Load(writeTemp(t, yaml))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		if d.Operational.ValidationTimeout != 60*time.Second {
-			t.Fatalf("validation_timeout=%v want 60s", d.Operational.ValidationTimeout)
-		}
-		if d.Operational.BackupCount != 1 {
-			t.Fatalf("backup_count=%d want default 1", d.Operational.BackupCount)
-		}
-	})
-	t.Run("backup count explicit value honored", func(t *testing.T) {
-		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {backup_count: 3}"
-		d, err := Load(writeTemp(t, yaml))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		if d.Operational.BackupCount != 3 {
-			t.Fatalf("backup_count=%d want 3", d.Operational.BackupCount)
-		}
-	})
-	t.Run("negative backup count rejected", func(t *testing.T) {
-		yaml := "version: 1\nproviders: {a: {models: [codex/m]}}\noperational: {backup_count: -1}"
-		if _, err := Load(writeTemp(t, yaml)); err == nil {
-			t.Fatal("accepted negative backup count")
+		if err != nil || d.Operational.ValidationTimeout != 60*time.Second {
+			t.Fatalf("operational=%+v err=%v", d.Operational, err)
 		}
 	})
 	t.Run("bad duration rejected", func(t *testing.T) {

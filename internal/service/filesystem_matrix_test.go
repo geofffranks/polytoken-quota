@@ -91,7 +91,7 @@ func fsUnregisteredUntouched(t *testing.T) {
 	c, err := staging.Builder{
 		TempRoot: t.TempDir(), AuthMode: staging.AuthInert,
 		Sources: staging.FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"}, nil)
+	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +121,8 @@ func fsSymlinkRefused(t *testing.T) {
 		t.Skipf("symlink unsupported: %v", err)
 	}
 	in := policy.Target{ID: "t", Root: root, Definitions: []policy.Definition{{Path: "link.md"}}}
-	if _, err := target.Resolve(in); !errors.Is(err, target.ErrSymlinkManagedFile) {
-		t.Fatalf("want ErrSymlinkManagedFile, got %v", err)
+	if _, err := target.Resolve(in); err == nil {
+		t.Fatal("definition target was accepted")
 	}
 }
 
@@ -154,7 +154,7 @@ func fsRestrictiveModes(t *testing.T) {
 	c, err := staging.Builder{
 		TempRoot: t.TempDir(), AuthMode: staging.AuthInert,
 		Sources: staging.FSMaterializer{GlobalDir: globalDir},
-	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"}, nil)
+	}.Build(context.Background(), res, reconcile.Plan{TargetID: "global"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,19 +283,17 @@ func fsPartialSuccess(t *testing.T) {
 	pub := publish.Publisher{
 		Locker:      realFlock{path: filepath.Join(root, "lock.lock")},
 		State:       store,
-		JournalPath: filepath.Join(root, "journal", "a.json"),
-		Backups:     publish.BackupStore{Root: filepath.Join(root, "backups"), Limit: 3},
 		ManagedRoot: aDir,
 	}
 	tx := publish.Transaction{
 		Prior:    prior,
 		Next:     next,
 		TargetID: "a",
-		Replacements: []publish.Replacement{{
+		Replacement: &publish.Replacement{
 			LivePath: aLive, TempPath: aTemp,
 			OldHash: sha256sum(aPrior), NewHash: sha256sum(aCandidate),
 			Mode: 0o600,
-		}},
+		},
 	}
 	if _, err := pub.ApplyUnderLock(context.Background(), tx); err != nil {
 		t.Fatalf("publish target a: %v", err)

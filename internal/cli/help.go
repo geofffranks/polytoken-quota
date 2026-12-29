@@ -52,7 +52,7 @@ var helpDocs = map[string]helpDoc{
 		flags: []flagDoc{
 			{"--force", "Overwrite existing state without confirmation; operator selection consent (selection.jev) is preserved, not reset"},
 			{"--provider-only", "Create or replace the policy in the opt-in provider-only mode (enrolled provider IDs only; legacy target/model fields are rejected in that mode)"},
-			{"--preview", "Show the provider-only migration preview (enrollment, operator-owned legacy edits, backup/journal references, rollback guidance) without writing anything"},
+			{"--preview", "Show the provider-only migration preview (enrollment, operator-owned legacy edits, the preserved policy copy, rollback guidance) without writing anything"},
 		},
 	},
 	"status": {

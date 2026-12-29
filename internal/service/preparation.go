@@ -32,19 +32,6 @@ type PrepareResult struct {
 	// ChangedEdits is the subset of Plan.Edits whose containing file is in
 	// ChangedFiles.
 	ChangedEdits []reconcile.FieldEdit
-	// Replacements is the filtered set of publication replacements with
-	// equal-hash entries removed.
-	Replacements []publishReplacement
-}
-
-// publishReplacement is a minimal view of a publish replacement for
-// preparation testing without pulling the publish package into a pure
-// preparation test.
-type publishReplacement struct {
-	LivePath string
-	TempPath string
-	OldHash  [32]byte
-	NewHash  [32]byte
 }
 
 // HasProvenChange reports whether at least one managed file has a proven
@@ -160,12 +147,6 @@ func ProjectChains(desired policy.Desired, observed state.State, target policy.T
 		}
 		out = append(out, projectChain(desired, observed, ch.name, ch.chain, ranks))
 	}
-	for _, def := range target.Definitions {
-		if len(def.Chain) == 0 {
-			continue
-		}
-		out = append(out, projectChain(desired, observed, def.Path, def.Chain, ranks))
-	}
 	return out
 }
 
@@ -244,11 +225,9 @@ func HasProvenChangeAcrossTargets(results []PrepareResult) bool {
 // by comparing staged candidate file hashes against corresponding live files.
 // ChangedFiles maps each policy-relative file path whose staged SHA-256 differs
 // from the live file (or whose live file does not exist). ChangedEdits is the
-// subset of Plan.Edits whose containing file is in ChangedFiles. Replacements
-// are built from the same hashes with equal-hash entries already dropped.
+// subset of Plan.Edits whose containing file is in ChangedFiles.
 func BuildPrepareResult(targetID string, plan reconcile.Plan, liveRoot, stagedDir string) (PrepareResult, error) {
 	changedFiles := make(map[string]bool)
-	var replacements []publishReplacement
 	seen := map[string]bool{}
 	for _, fe := range plan.Edits {
 		if seen[fe.File] {
@@ -264,12 +243,6 @@ func BuildPrepareResult(targetID string, plan reconcile.Plan, liveRoot, stagedDi
 		if old != new {
 			changedFiles[fe.File] = true
 		}
-		replacements = append(replacements, publishReplacement{
-			LivePath: livePath,
-			TempPath: tempPath,
-			OldHash:  old,
-			NewHash:  new,
-		})
 	}
 	return PrepareResult{
 		TargetID:     targetID,
@@ -277,7 +250,6 @@ func BuildPrepareResult(targetID string, plan reconcile.Plan, liveRoot, stagedDi
 		Plan:         plan,
 		ChangedFiles: changedFiles,
 		ChangedEdits: filterEditsByChangedFiles(plan.Edits, changedFiles),
-		Replacements: DropEqualHashReplacements(replacements),
 	}, nil
 }
 
@@ -298,17 +270,6 @@ func fileSHA256Pair(livePath, tempPath string) (old, new [32]byte, err error) {
 	}
 	old = sha256.Sum256(liveData)
 	return old, new, nil
-}
-
-// DropEqualHashReplacements removes replacements whose OldHash equals NewHash.
-func DropEqualHashReplacements(replacements []publishReplacement) []publishReplacement {
-	out := make([]publishReplacement, 0, len(replacements))
-	for _, r := range replacements {
-		if r.OldHash != r.NewHash {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func filterEditsByChangedFiles(edits []reconcile.FieldEdit, changedFiles map[string]bool) []reconcile.FieldEdit {

@@ -517,47 +517,30 @@ func TestComputeRankingLookupPreservesChainTie(t *testing.T) {
 	}}
 	ranks, _ := ComputeRanking(d, s, rankNow)
 	target := policy.Target{
-		ID: "t", Root: "/r",
-		Definitions: []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"sparse/x", "full/x"}}},
+		ID: "t", Root: "/r", Global: true,
+		Full: policy.Chain{"sparse/x", "full/x"},
 	}
 	plan, err := reconcile.Build(d, s, target, ranks)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := modelScalar(plan, "agent.md")
+	got := modelScalar(plan, "config.yaml")
 	if got != "sparse/x" {
 		t.Fatalf("shared routing rank should preserve authored head; got model=%q want %q", got, "sparse/x")
 	}
 }
 
-// TestRoutingDefinitionNamesAndOrdering proves route metadata preserves the
-// canonical core order and deterministically sorts named definitions while
-// retaining exact target/path/chain identity. Duplicate names are disambiguated
-// with policy-relative path context and missing names use a stable path fallback.
+// TestRoutingDefinitionMetadataIncludesAllCoreRoutes checks the canonical core
+// order and the global config source for each route.
 func TestRoutingDefinitionMetadataIncludesAllCoreRoutes(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "home", "alice", ".config", "CANARY-routing")
-	writeDefinition := func(rel, frontmatter string) {
-		t.Helper()
-		path := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("---\n"+frontmatter+"\n---\nbody\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	writeDefinition("subagents/zeta.md", "name: Shared\npolytoken:\n  model: live/zeta")
-	writeDefinition("subagents/alpha.md", "name: Shared\npolytoken:\n  fallback_models: [live/alpha]")
-	writeDefinition("facets/no-name.md", "polytoken:\n  model: live/fallback")
 
 	desired := policy.Desired{
 		Global: policy.Target{ID: "global", Global: true, Root: root,
 			Full: policy.Chain{"full/a"}, Mini: policy.Chain{"mini/a"}, Nano: policy.Chain{"nano/a"}, Classifier: policy.Chain{"classifier/a"},
-			Definitions: []policy.Definition{
-				{Path: "subagents/zeta.md", Chain: policy.Chain{"desired/zeta"}},
-				{Path: "facets/no-name.md", Chain: policy.Chain{"desired/fallback"}},
-				{Path: "subagents/alpha.md", Chain: policy.Chain{"desired/alpha"}},
-			},
 		},
 	}
 	resolved, err := NewTargetRegistry().ResolveTargets(desired)
@@ -568,9 +551,9 @@ func TestRoutingDefinitionMetadataIncludesAllCoreRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantNames := []string{"full", "mini", "nano", "classifier", "no-name", "Shared (subagents/alpha.md)", "Shared (subagents/zeta.md)"}
-	wantPaths := []string{"config.yaml", "config.yaml", "config.yaml", "config.yaml", "facets/no-name.md", "subagents/alpha.md", "subagents/zeta.md"}
-	wantHeads := []string{"full/a", "mini/a", "nano/a", "classifier/a", "desired/fallback", "desired/alpha", "desired/zeta"}
+	wantNames := []string{"full", "mini", "nano", "classifier"}
+	wantPaths := []string{"config.yaml", "config.yaml", "config.yaml", "config.yaml"}
+	wantHeads := []string{"full/a", "mini/a", "nano/a", "classifier/a"}
 	if len(got) != len(wantNames) {
 		t.Fatalf("metadata=%+v", got)
 	}
@@ -581,19 +564,14 @@ func TestRoutingDefinitionMetadataIncludesAllCoreRoutes(t *testing.T) {
 	}
 }
 
-// TestRoutingOutputNeverLeaksCanonicalRoots proves the service-ready metadata
-// and resolver errors expose only target IDs and normalized policy-relative
-// paths, never synthetic home/secret canonical roots or raw frontmatter secrets.
+// TestRoutingOutputNeverLeaksCanonicalRoots checks that route metadata and
+// resolver errors expose safe target identities rather than canonical roots.
 func TestRoutingOutputNeverLeaksCanonicalRoots(t *testing.T) {
 	secretRoot := filepath.Join(t.TempDir(), "home", "victim", ".config", "CANARY-SECRET-ROOT")
-	path := filepath.Join(secretRoot, "subagents", "agent.md")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(secretRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("---\nname: 'Agent\\napi_key=CANARY-NAME-SECRET'\npolytoken:\n  model: codex/gpt\n---\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	desired := policy.Desired{Global: policy.Target{ID: "global", Global: true, Root: secretRoot, Definitions: []policy.Definition{{Path: "subagents/agent.md", Chain: policy.Chain{"codex/gpt"}}}}}
+	desired := policy.Desired{Global: policy.Target{ID: "global", Global: true, Root: secretRoot, Full: policy.Chain{"codex/gpt"}}}
 	resolved, err := NewTargetRegistry().ResolveTargets(desired)
 	if err != nil {
 		t.Fatal(err)
@@ -607,29 +585,13 @@ func TestRoutingOutputNeverLeaksCanonicalRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := string(encoded)
-	for _, forbidden := range []string{secretRoot, "CANARY-SECRET-ROOT", "CANARY-NAME-SECRET", "api_key"} {
+	for _, forbidden := range []string{secretRoot, "CANARY-SECRET-ROOT"} {
 		if strings.Contains(output, forbidden) {
 			t.Fatalf("metadata leaked %q: %s", forbidden, output)
 		}
 	}
-	if !strings.Contains(output, `"target_id":"global"`) || !strings.Contains(output, `"source_path":"subagents/agent.md"`) {
+	if !strings.Contains(output, `"target_id":"global"`) || !strings.Contains(output, `"source_path":"config.yaml"`) {
 		t.Fatalf("metadata lacks safe location: %s", output)
-	}
-
-	_, err = NewTargetRegistry().ResolveTargets(policy.Desired{Global: policy.Target{ID: "global", Global: true, Root: secretRoot, Definitions: []policy.Definition{{Path: filepath.Join(secretRoot, "missing.md")}}}})
-	if err == nil {
-		t.Fatal("absolute definition path accepted")
-	}
-	if strings.Contains(err.Error(), secretRoot) || strings.Contains(err.Error(), "CANARY-SECRET-ROOT") {
-		t.Fatalf("resolution error leaked canonical root: %v", err)
-	}
-
-	_, err = NewTargetRegistry().ResolveTargets(policy.Desired{Global: policy.Target{ID: "global", Global: true, Root: secretRoot, Definitions: []policy.Definition{{Path: "subagents/missing.md"}}}})
-	if err == nil {
-		t.Fatal("missing definition accepted")
-	}
-	if strings.Contains(err.Error(), secretRoot) || strings.Contains(err.Error(), "CANARY-SECRET-ROOT") {
-		t.Fatalf("missing-definition error leaked canonical root: %v", err)
 	}
 
 	missingRoot := filepath.Join(t.TempDir(), "home", "victim", ".config", "CANARY-MISSING-ROOT")
@@ -651,7 +613,7 @@ func modelScalar(plan reconcile.Plan, file string) string {
 		if e.File != file || e.Scalar == nil {
 			continue
 		}
-		if len(e.Path) == 2 && e.Path[0] == "polytoken" && e.Path[1] == "model" {
+		if len(e.Path) == 2 && e.Path[0] == "defaults" && e.Path[1] == "full" {
 			return *e.Scalar
 		}
 	}

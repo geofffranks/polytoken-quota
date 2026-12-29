@@ -4,8 +4,7 @@ package service
 // folds the observations into the next state (preserving last-good snapshots on
 // failure), and optionally runs the full stage/validate/publish reconcile
 // pipeline against the freshly observed state. It reuses the common
-// Coordinator.transact path for lock/recover/save, so crash recovery and the
-// single locked cycle are identical to every other mutator.
+// Coordinator.transact locked path.
 
 import (
 	"context"
@@ -71,7 +70,7 @@ func (c *Coordinator) transactQuotaCheck(ctx context.Context, recovered state.St
 		if desired.ProviderOnly() {
 			// The provider gate replaces chain processTargets: it stages and
 			// validates the composed candidate on every registered root and
-			// commits at most one global journal transaction carrying the next
+			// commits at most one global publication carrying the next
 			// ownership state. Observations stay independent of a refusal.
 			c.step("load-sources")
 			targets, terr = c.Targets.ResolveTargets(desired)

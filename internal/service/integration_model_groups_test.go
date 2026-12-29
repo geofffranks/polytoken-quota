@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -34,10 +33,7 @@ func modelGroupsCoord(t *testing.T, desired policy.Desired, globalDir, workRoot 
 	pub := publish.Publisher{
 		Locker:      publish.NewFileLock(filepath.Join(workRoot, "lock", "apply.lock")),
 		State:       store,
-		JournalPath: filepath.Join(workRoot, "journal", "apply.json"),
-		Backups:     publish.BackupStore{Root: filepath.Join(workRoot, "backups"), Limit: 3},
 		ManagedRoot: globalDir,
-		Clock:       clock,
 	}
 	builder := staging.Builder{
 		TempRoot: filepath.Join(workRoot, "stage"),
@@ -73,11 +69,8 @@ func skipFields(t *testing.T, out TargetOutcome) []string {
 }
 
 // TestReconcileModelGroupsGlobalLayerLeavesDefaultsOperatorOwned is scenario 1:
-// a legacy policy with full/mini/nano/classifier chains and a managed subagent,
-// over a v4 global config that Polytoken re-saved with modelgroups. The
-// reconcile must apply without pending, leave every defaults byte untouched,
-// still flip the disabled model to enabled, still manage the subagent, and
-// report the skipped tier-default fields.
+// a legacy policy over a v4 global config with modelgroups. Reconcile leaves
+// defaults unchanged, enables the model, and reports the skipped tier defaults.
 func TestReconcileModelGroupsGlobalLayerLeavesDefaultsOperatorOwned(t *testing.T) {
 	root := t.TempDir()
 	sourceDir := filepath.Join(root, "source")
@@ -115,10 +108,6 @@ func TestReconcileModelGroupsGlobalLayerLeavesDefaultsOperatorOwned(t *testing.T
 			Full:   policy.Chain{"codex/gpt", "zai/glm"},
 			Mini:   policy.Chain{"zai/glm"},
 			Nano:   policy.Chain{"codex/gpt"},
-			Definitions: []policy.Definition{{
-				Path:  filepath.Join("subagents", "agent.md"),
-				Chain: policy.Chain{"codex/gpt", "zai/glm"},
-			}},
 		},
 	}
 
@@ -173,108 +162,6 @@ func TestReconcileModelGroupsGlobalLayerLeavesDefaultsOperatorOwned(t *testing.T
 		t.Fatalf("models.enabled edits not applied: %+v", doc.Models)
 	}
 
-	// Definition-file edits keep working: the subagent gained the fallback.
-	gotAgent, err := os.ReadFile(filepath.Join(sourceDir, "subagents", "agent.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(gotAgent), "fallback_models") || !strings.Contains(string(gotAgent), "zai/glm") {
-		t.Fatalf("subagent fallback_models not written:\n%s", gotAgent)
-	}
-	if !strings.Contains(string(gotAgent), "model: codex/gpt") {
-		t.Fatalf("subagent primary model changed:\n%s", gotAgent)
-	}
-}
-
-// TestReconcileModelGroupsProjectLayerBlocksSharedDefaultsEdits is scenario 2:
-// the global layer carries no modelgroups, but a registered project layer
-// does. The staged merge composes the layers, so the shared global plan must
-// not propose defaults edits either: without the guard the project candidate's
-// merged config would combine the inserted tier default with the project's
-// modelgroups and Polytoken would reject it. The defaults block must never
-// appear and both targets must report the skip.
-func TestReconcileModelGroupsProjectLayerBlocksSharedDefaultsEdits(t *testing.T) {
-	root := t.TempDir()
-	globalDir := filepath.Join(root, "global")
-	projDir := filepath.Join(root, "proj")
-	config := "version: 4\n" +
-		"providers:\n" +
-		"  codex:\n" +
-		"    api_key: inert\n" +
-		"  zai:\n" +
-		"    api_key: inert\n" +
-		"models:\n" +
-		"  codex/gpt:\n" +
-		"    enabled: true\n" +
-		"  zai/glm:\n" +
-		"    enabled: true\n"
-	writeFile(t, filepath.Join(globalDir, "config.yaml"), config)
-	writeFile(t, filepath.Join(projDir, ".polytoken", "config.yaml"),
-		"version: 4\nmodelgroups:\n  failover:\n    - codex/gpt\n")
-
-	desired := policy.Desired{
-		Version: 1,
-		Providers: map[policy.MappingID]policy.Mapping{
-			"codex": {Models: map[string]policy.ModelBaseline{"codex/gpt": {Enabled: true}}},
-			"zai":   {Models: map[string]policy.ModelBaseline{"zai/glm": {Enabled: true}}},
-		},
-		Global: policy.Target{
-			ID:     "global",
-			Root:   globalDir,
-			Global: true,
-			Full:   policy.Chain{"codex/gpt", "zai/glm"},
-		},
-		Projects: []policy.Target{{ID: "proj", Root: projDir}},
-	}
-
-	coord := modelGroupsCoord(t, desired, globalDir, filepath.Join(root, "util"))
-	out := coord.Reconcile(context.Background(), false, false, false)
-	if !out.Accepted {
-		t.Fatalf("reconcile not accepted: %+v err=%v", out, out.Error)
-	}
-	if out.PendingCount() != 0 {
-		t.Fatalf("targets pending: %+v", out.Targets)
-	}
-	for _, tgt := range out.Targets {
-		if tgt.TargetID != "global" {
-			continue // the project target manages no chains: nothing to skip
-		}
-		if got := skipFields(t, tgt); !slices.Equal(got, []string{"defaults.full"}) {
-			t.Fatalf("target %s skipped = %v, want [defaults.full]", tgt.TargetID, got)
-		}
-	}
-
-	// The global config gains no defaults section: the shared global plan is
-	// what project staging applies to its merged validation copies, so the
-	// guard must have kept every tier-default write out of it. (The legacy
-	// pipeline re-marshals the merged effective config — pre-existing
-	// behavior — so the assertion is value-level.)
-	gotConfig, err := os.ReadFile(filepath.Join(globalDir, "config.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(gotConfig, &doc); err != nil {
-		t.Fatalf("parse published config: %v\n%s", err, gotConfig)
-	}
-	if _, ok := doc["defaults"]; ok {
-		t.Fatalf("defaults section written despite modelgroups on the project layer:\n%s", gotConfig)
-	}
-	if _, ok := doc["modelgroups"]; ok {
-		t.Fatalf("modelgroups appeared on the global layer:\n%s", gotConfig)
-	}
-	if models, ok := doc["models"].(map[string]any); !ok ||
-		len(models) != 2 || models["codex/gpt"] == nil || models["zai/glm"] == nil {
-		t.Fatalf("models block changed:\n%s", gotConfig)
-	}
-	// The project layer is untouched too.
-	gotProj, err := os.ReadFile(filepath.Join(projDir, ".polytoken", "config.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotProj) != "version: 4\nmodelgroups:\n  failover:\n    - codex/gpt\n" {
-		t.Fatalf("project config.yaml changed:\n%s", gotProj)
-	}
 }
 
 // TestReconcileWithoutModelGroupsStillWritesDefaults is scenario 3's control at

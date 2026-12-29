@@ -267,13 +267,13 @@ func doctorStateStore(t *testing.T, st state.State) state.Store {
 // It replaces the removed quotaDoctorInspector.Findings path.
 func doctorQuotaFindings(t *testing.T, observed state.State, desired policy.Desired, now time.Time, evidence *quota.EvidenceRegistry) []doctor.Finding {
 	t.Helper()
-	probes, _ := buildDoctorQuotaProbes(doctorQuotaInputs{
+	probes := buildDoctorQuotaProbes(doctorQuotaInputs{
 		observed: observed,
 		desired:  desired,
 		now:      now,
 		evidence: evidence,
 	})
-	return doctor.QuotaFindings(probes, false, now)
+	return doctor.QuotaFindings(probes, now)
 }
 
 func TestDoctorProbesPreserveUnavailableQuota(t *testing.T) {
@@ -283,7 +283,7 @@ func TestDoctorProbesPreserveUnavailableQuota(t *testing.T) {
 	observed := state.State{Providers: map[string]state.ProviderState{
 		"clod": {Availability: state.Unavailable, QuotaSnapshot: &quota.QuotaSnapshot{Availability: quota.QuotaUnavailable}},
 	}}
-	probes, _ := buildDoctorQuotaProbes(doctorQuotaInputs{desired: desired, observed: observed})
+	probes := buildDoctorQuotaProbes(doctorQuotaInputs{desired: desired, observed: observed})
 	if got := probes[0].Snapshot.Availability; got != quota.QuotaUnavailable {
 		t.Fatalf("doctor received %v for a known unavailable provider", got)
 	}
@@ -295,7 +295,7 @@ func TestDoctorProbesIncludeNormalizedMappings(t *testing.T) {
 		"codex":  {Quota: &policy.QuotaConfig{Adapter: "codex", FreshnessTTL: time.Hour}},
 		"legacy": {Models: map[string]policy.ModelBaseline{"legacy/model": {}}},
 	}}
-	probes, _ := buildDoctorQuotaProbes(doctorQuotaInputs{desired: desired, observed: state.State{Providers: map[string]state.ProviderState{}}, now: now})
+	probes := buildDoctorQuotaProbes(doctorQuotaInputs{desired: desired, observed: state.State{Providers: map[string]state.ProviderState{}}, now: now})
 	seen := map[string]doctor.QuotaProbe{}
 	for _, probe := range probes {
 		seen[probe.Provider] = probe

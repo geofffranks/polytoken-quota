@@ -29,8 +29,8 @@ var tierDefaultEditFields = []string{
 // tierDefaultEditPaths maps each tier-default field to its config.yaml key path.
 var tierDefaultEditPaths = map[string][]string{
 	"defaults.full": {"defaults", "full"},
-	"defaults.mini":  {"defaults", "mini"},
-	"defaults.nano":  {"defaults", "nano"},
+	"defaults.mini": {"defaults", "mini"},
+	"defaults.nano": {"defaults", "nano"},
 	"autonomous_permission_matcher.classifier_model": {"autonomous_permission_matcher", "classifier_model"},
 }
 
@@ -94,17 +94,12 @@ func TestModelGroupsSkipsTierDefaults(t *testing.T) {
 			t.Fatalf("%s enabled edit = %+v", base, got)
 		}
 	}
-	// Definition-file edits keep working.
-	if got := chainEdit(t, p, "agent.md"); !slices.Equal(got, []string{"codex/gpt", "zai/glm"}) {
-		t.Fatalf("definition chain = %v", got)
-	}
 }
 
 func TestModelGroupsSkipsRoutingReorderDefaults(t *testing.T) {
 	// Routing with inverted ranks: without the guard the reorder would rewrite
 	// every tier-default first survivor to zai/glm. Under modelgroups the plan
-	// must not propose tier-default edits at all, while the definition file
-	// still carries the reordered chain.
+	// must not propose tier-default edits.
 	d, s, target := modelGroupsFixture(true)
 	d.Routing.Enabled = true
 	ranks := RankLookup{"codex": 1, "zai": 0}
@@ -115,9 +110,6 @@ func TestModelGroupsSkipsRoutingReorderDefaults(t *testing.T) {
 	assertNoTierDefaultEdits(t, p)
 	if len(p.Skipped) == 0 {
 		t.Fatalf("no skip diagnostics on reordered plan %+v", p)
-	}
-	if got := chainEdit(t, p, "agent.md"); !slices.Equal(got, []string{"zai/glm", "codex/gpt"}) {
-		t.Fatalf("definition chain = %v, want the reordered chain", got)
 	}
 }
 
@@ -162,14 +154,13 @@ func TestModelGroupsDeadDefaultsChainDoesNotBlockTarget(t *testing.T) {
 	// field is left operator-owned.
 	d, s, target := modelGroupsFixture(true)
 	target.Full = policy.Chain{"codex/gpt"}
-	target.Definitions = []policy.Definition{{Path: "agent.md", Chain: policy.Chain{"zai/glm"}}}
 	setMode(&s, "codex", state.ModeDisabled)
 	p, err := Build(d, s, target, nil)
 	if err != nil {
 		t.Fatalf("modelgroups target must not fail on a dead defaults chain: %v", err)
 	}
 	assertNoTierDefaultEdits(t, p)
-	if got := chainEdit(t, p, "agent.md"); !slices.Equal(got, []string{"zai/glm"}) {
-		t.Fatalf("definition chain = %v", got)
+	if got := enabledEdit(t, p, "zai/glm"); got.Enabled == nil || !*got.Enabled {
+		t.Fatalf("healthy model enabled edit = %+v", got)
 	}
 }

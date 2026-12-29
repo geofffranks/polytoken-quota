@@ -6,8 +6,7 @@ Task-assessment/selection contracts live in `internal/selection/AGENTS.md`. Sele
 
 Short-lived Go CLI (`polytoken-quota`) that maintains durable independent
 quota/availability state and safely reconciles only
-explicitly managed Polytoken model fields across a global target and registered
-project targets.
+explicitly managed fields in the global Polytoken configuration.
 
 Approved spec: `docs/superpowers/polytoken-quota-reconciler/design_spec.md`
 Approved plan: `docs/superpowers/polytoken-quota-reconciler/plan.md`
@@ -94,8 +93,8 @@ Contract tests invoke the real Polytoken binary against complete private staging
   environment — strictly opt-in, no shell fragments, no notice-content
   interpolation. Diagnostics must not imply broader live-session inspection
   or control than this.
-- **Scoped ownership.** Modify only exact managed fields in explicitly registered
-  definition files. Never scan arbitrary workspace roots or adopt new files implicitly.
+- **Scoped ownership.** Modify only exact managed fields in the configured global
+  `config.yaml`. Never scan arbitrary workspace roots or adopt new files implicitly.
 - **Validation isolation.** Validate against a complete standalone staging root with
   a neutral working directory containing no `.polytoken`; never against live files.
 

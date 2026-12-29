@@ -49,7 +49,7 @@ func (m *retryHistoryModel) attempt(targets []string, failed map[string]bool) {
 
 // Finite fake-publisher schedules model coordinator retry isolation, not durable filesystem journaling.
 func TestCoordinatorBoundedRetryHistoriesPersistRevisionAndIsolateTargets(t *testing.T) {
-	targets := []string{"global", "project-a"}
+	targets := []string{"global"}
 	const initialRevision uint64 = 20
 	for schedule := 0; schedule < 1<<(len(targets)*3); schedule++ {
 		t.Run(fmt.Sprintf("schedule-%02x", schedule), func(t *testing.T) {
@@ -63,7 +63,7 @@ func TestCoordinatorBoundedRetryHistoriesPersistRevisionAndIsolateTargets(t *tes
 				}
 			}
 			publisher := &retryHistoryPublisher{store: store, failures: faults, applies: map[string]int{}}
-			base := newCoordinatorSpy().withTargets("global", validTargetKey, "project-a", validTargetKey)
+			base := newCoordinatorSpy().withTargets(t, "global", validTargetKey)
 			base.Coordinator.State = store
 			base.Coordinator.Publish = publisher
 			model := retryHistoryModel{revision: initialRevision, applied: map[string]uint64{}}

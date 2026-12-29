@@ -77,7 +77,7 @@ func importSources(degraded, ambiguous bool) staticReader {
 		r.global.Config.Providers = []SourceMapping{globalMapping(false)}
 	}
 	if ambiguous {
-		r.global.Definitions = append(r.global.Definitions, fixtureDefinitions["drift.md"])
+		r.global.Config.Full = Chain{"codex/unmapped"}
 	}
 	return r
 }
@@ -160,8 +160,8 @@ func TestInitProposesOnlyModelBearingDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if got := definitionPaths(d); !slices.Equal(got, []string{"model.md"}) {
-		t.Fatalf("definition paths got=%v want=[model.md]", got)
+	if got := definitionPaths(d); len(got) != 0 {
+		t.Fatalf("init imported definitions: %v", got)
 	}
 	if len(concreteModels(d)) == 0 {
 		t.Fatal("no explicit model enumeration")
@@ -179,8 +179,8 @@ func TestInitReportsInvalidReferences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if len(r.Uncovered) != 1 || r.Uncovered[0].File != "drift.md" {
-		t.Fatalf("uncovered=%v", r.Uncovered)
+	if len(r.Uncovered) != 0 {
+		t.Fatalf("definitions should not be inspected: uncovered=%v", r.Uncovered)
 	}
 }
 
@@ -228,11 +228,8 @@ body
 	if !reflect.DeepEqual(got.Config.Full, Chain{"codex/gpt"}) || !reflect.DeepEqual(got.Config.Classifier, Chain{"codex/gpt"}) {
 		t.Fatalf("managed chains=%+v", got.Config)
 	}
-	if len(got.Definitions) != 1 || got.Definitions[0].Model != "codex/gpt" {
-		t.Fatalf("definitions=%+v", got.Definitions)
-	}
-	if got.Definitions[0].Path != "subagents/agent.md" {
-		t.Fatalf("definition path=%q", got.Definitions[0].Path)
+	if len(got.Definitions) != 0 {
+		t.Fatalf("source reader imported definitions: %+v", got.Definitions)
 	}
 }
 
@@ -256,45 +253,12 @@ func TestFilesystemSourceReaderAcceptsBOMAndWhitespaceFences(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "subagents", "ws.md"), []byte(ws), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (FilesystemSourceReader{GlobalDir: root}).Global(context.Background())
+	paths, err := DiscoverManagedFiles(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]string{}
-	for _, d := range got.Definitions {
-		found[d.Path] = d.Model
-	}
-	if found["subagents/bom.md"] != "codex/gpt" {
-		t.Fatalf("BOM-prefixed definition not read: %+v", got.Definitions)
-	}
-	if found["subagents/ws.md"] != "zai/glm" {
-		t.Fatalf("whitespace-fence definition not read: %+v", got.Definitions)
-	}
-}
-
-func TestFilesystemSourceReaderUsesOnlyRegisteredProjects(t *testing.T) {
-	root := t.TempDir()
-	global := filepath.Join(root, "global")
-	project := filepath.Join(root, "project")
-	unregistered := filepath.Join(root, "unregistered")
-	for _, dir := range []string{global, project, unregistered} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("models: {}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	desiredPath := filepath.Join(root, "desired.yaml")
-	if err := os.WriteFile(desiredPath, []byte("version: 1\nproviders: {}\nglobal: {id: global, root: "+global+"}\nprojects:\n  - id: registered\n    root: "+project+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := (FilesystemSourceReader{GlobalDir: global, DesiredPath: desiredPath}).Projects(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].ID != "registered" || got[0].Root != project {
-		t.Fatalf("projects=%+v", got)
+	if !slices.Equal(paths, []string{"subagents/bom.md", "subagents/ws.md"}) {
+		t.Fatalf("definition paths = %v", paths)
 	}
 }
 
@@ -331,14 +295,9 @@ func TestFilesystemSourceReaderExcludesBackupAndEphemeralFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reader := FilesystemSourceReader{GlobalDir: root}
-	got, err := reader.Global(context.Background())
+	paths, err := DiscoverManagedFiles(root)
 	if err != nil {
 		t.Fatal(err)
-	}
-	var paths []string
-	for _, d := range got.Definitions {
-		paths = append(paths, d.Path)
 	}
 	if len(paths) != 1 || paths[0] != "subagents/agent.md" {
 		t.Fatalf("expected only [subagents/agent.md], got %v", paths)

@@ -127,10 +127,6 @@ func diagnosticFixture(t *testing.T, routingEnabled bool) (*diagnosticDeps, stri
 			ID: "global", Root: root, Global: true,
 			Full: policy.Chain{"beta/full", "alpha/full"}, Mini: policy.Chain{"alpha/full"}, Nano: policy.Chain{"beta/full"},
 			Classifier: policy.Chain{"alpha/full", "beta/full"},
-			Definitions: []policy.Definition{
-				{Path: "subagents/zeta.md", Chain: policy.Chain{"beta/full", "alpha/full"}},
-				{Path: "subagents/alpha.md", Chain: policy.Chain{"alpha/full", "beta/full"}},
-			},
 		},
 		Projects: []policy.Target{{ID: "project-b", Root: root, Full: policy.Chain{"alpha/full"}}},
 	}
@@ -372,11 +368,16 @@ func TestMergedStatusViewNeverCheckedAndFatal(t *testing.T) {
 func TestMergedStatusViewPendingTargetsAndErrors(t *testing.T) {
 	d, _ := diagnosticFixture(t, true)
 	d.observed.Targets = map[string]state.TargetState{
-		"project-b": {Pending: &state.ApplyFailure{Stage: "apply"}},
+		"project-b":       {Pending: &state.ApplyFailure{Stage: "apply"}},
+		"global":          {Pending: &state.ApplyFailure{Stage: "apply"}},
+		"quota-reconcile": {Pending: &state.ApplyFailure{Stage: "apply"}},
 	}
 	report := diagnosticCoordinator(d).BuildDiagnosticSnapshot(context.Background()).MergedStatusView()
-	if len(report.PendingTargets) != 1 || report.PendingTargets[0] != "project-b" {
-		t.Fatalf("PendingTargets = %v, want [project-b]", report.PendingTargets)
+	if !reflect.DeepEqual(report.PendingTargets, []string{"global", "quota-reconcile"}) {
+		t.Fatalf("PendingTargets = %v, want global and quota-reconcile", report.PendingTargets)
+	}
+	if len(report.PendingDetails) != 2 || report.PendingDetails[0].TargetID != "global" || report.PendingDetails[1].TargetID != "quota-reconcile" {
+		t.Fatalf("PendingDetails = %+v, want global and quota-reconcile", report.PendingDetails)
 	}
 	if report.Error != "" {
 		t.Fatalf("unexpected fatal error: %q", report.Error)
@@ -476,7 +477,6 @@ func TestQuotaExemptMappingStatusAndRouteSafety(t *testing.T) {
 		Models: map[string]policy.ModelBaseline{"minime/qwen": {Enabled: true}},
 	}
 	d.desired.Global.Classifier = policy.Chain{"alpha/full", "minime/qwen", "beta/full"}
-	d.desired.Global.Definitions[0].Chain = policy.Chain{"beta/full", "minime/qwen", "alpha/full"}
 	d.observed.Providers["minime"] = state.ProviderState{
 		QuotaAttempt: &quota.QuotaSnapshot{MappingID: "minime", CheckedAt: diagnosticAsOf.Add(-time.Hour), Status: quota.SourceFailed, Error: "stale local history"},
 	}
@@ -516,7 +516,7 @@ func TestQuotaExemptMappingStatusAndRouteSafety(t *testing.T) {
 		t.Fatalf("configured quota-exempt mapping missing from merged status: %+v", legacy.Providers)
 	}
 	for _, route := range snapshot.RoutingView().Routes {
-		if route.Name == "classifier" || route.Name == "Shared (subagents/zeta.md)" {
+		if route.Name == "classifier" {
 			if !slices.Contains(route.Effective, "minime/qwen") {
 				t.Fatalf("quota-exempt model missing from %s route: %+v", route.Name, route)
 			}
@@ -608,8 +608,8 @@ func TestStatusIgnoresRouteLocalErrors(t *testing.T) {
 	if status.Error != "" || len(status.Providers) != 2 {
 		t.Fatalf("route-local failure poisoned status: %+v", status)
 	}
-	if routingView := snapshot.RoutingView(); !routingView.Partial || len(routingView.Errors) != 1 {
-		t.Fatalf("routing selector did not retain local failure: %+v", routingView)
+	if routingView := snapshot.RoutingView(); routingView.Partial || len(routingView.Errors) != 0 {
+		t.Fatalf("unmanaged definition affected routing: %+v", routingView)
 	}
 }
 
@@ -641,12 +641,12 @@ func TestRoutingViewIncludesClassifierAndConcreteSources(t *testing.T) {
 	snapshot := diagnosticCoordinator(d).BuildDiagnosticSnapshot(context.Background())
 	bare := snapshot.RoutingView()
 	explain := snapshot.RoutingExplainView()
-	if bare.Error != "" || bare.Partial || len(bare.Errors) != 0 || len(bare.Routes) != 7 {
+	if bare.Error != "" || bare.Partial || len(bare.Errors) != 0 || len(bare.Routes) != 4 {
 		t.Fatalf("bare routing=%+v", bare)
 	}
-	wantNames := []string{"full", "mini", "nano", "classifier", "Shared (subagents/alpha.md)", "Shared (subagents/zeta.md)", "full"}
-	wantTargets := []string{"global", "global", "global", "global", "global", "global", "project-b"}
-	wantSources := []string{"config.yaml", "config.yaml", "config.yaml", "config.yaml", "subagents/alpha.md", "subagents/zeta.md", "config.yaml"}
+	wantNames := []string{"full", "mini", "nano", "classifier"}
+	wantTargets := []string{"global", "global", "global", "global"}
+	wantSources := []string{"config.yaml", "config.yaml", "config.yaml", "config.yaml"}
 	for i, want := range wantNames {
 		if bare.Routes[i].Name != want || bare.Routes[i].TargetID != wantTargets[i] || bare.Routes[i].SourcePath != wantSources[i] {
 			t.Fatalf("route[%d]=%+v want name=%q target=%q source=%q; routes=%+v", i, bare.Routes[i], want, wantTargets[i], wantSources[i], bare.Routes)
@@ -760,6 +760,7 @@ func TestRoutingExplainEmptyModelsUseNone(t *testing.T) {
 func TestRoutingExplainPendingTargetsSanitizedAndCopied(t *testing.T) {
 	d, _ := diagnosticFixture(t, true)
 	d.observed.Targets = map[string]state.TargetState{
+		"global":    {Pending: &state.ApplyFailure{}},
 		"z-project": {Pending: &state.ApplyFailure{}},
 		"a-project": {Pending: &state.ApplyFailure{}},
 		"bad:key":   {Pending: &state.ApplyFailure{}},
@@ -767,7 +768,7 @@ func TestRoutingExplainPendingTargetsSanitizedAndCopied(t *testing.T) {
 	}
 	snapshot := diagnosticCoordinator(d).BuildDiagnosticSnapshot(context.Background())
 	report := snapshot.RoutingExplainView()
-	want := []string{"<invalid>", "a-project", "z-project"}
+	want := []string{"global"}
 	if !reflect.DeepEqual(report.PendingTargets, want) {
 		t.Fatalf("pending targets=%v, want %v", report.PendingTargets, want)
 	}
@@ -831,33 +832,5 @@ func TestStatusProjectionStaysExemptionBlind(t *testing.T) {
 	plain[0].QuotaGateSuspended = row.QuotaGateSuspended
 	if !reflect.DeepEqual(plain[0], row) {
 		t.Fatalf("exempt projection %+v differs from the non-exempt projection beyond the flag", row)
-	}
-}
-
-func TestRoutingPartialDefinitionError(t *testing.T) {
-	d, canonicalRoot := diagnosticFixture(t, true)
-	broken := filepath.Join(d.desired.Global.Root, "subagents", "zeta.md")
-	if err := os.WriteFile(broken, []byte("---\nname: [broken\nsecret: CANARY-FRONTMATTER\n---\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	routingView := diagnosticCoordinator(d).BuildDiagnosticSnapshot(context.Background()).RoutingView()
-	if routingView.Error != "" || !routingView.Partial || len(routingView.Errors) != 1 {
-		t.Fatalf("partial routing classification=%+v", routingView)
-	}
-	if len(routingView.Routes) != 7 {
-		t.Fatalf("trustworthy routes were not preserved: %+v", routingView.Routes)
-	}
-	err := routingView.Errors[0]
-	if err.Scope != ErrorScopeRoute || err.TargetID != "global" || err.SourcePath != "subagents/zeta.md" || err.Summary == "" {
-		t.Fatalf("route-local error lacks safe identity: %+v", err)
-	}
-	encoded, marshalErr := json.Marshal(routingView)
-	if marshalErr != nil {
-		t.Fatal(marshalErr)
-	}
-	for _, forbidden := range []string{canonicalRoot, "CANARY-CANONICAL-ROOT", "CANARY-FRONTMATTER", "secret"} {
-		if strings.Contains(string(encoded), forbidden) {
-			t.Fatalf("partial route output leaked %q: %s", forbidden, encoded)
-		}
 	}
 }

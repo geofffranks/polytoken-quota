@@ -117,10 +117,8 @@ func canaryValidationFailure(t *testing.T, root, canary, stageTmp, logsDir, sour
 	testutil.WriteFile(t, filepath.Join(logsDir, "validation-failure.txt"), result.Error.Summary+"\n")
 }
 
-// canaryRecovery proves an interrupted apply recovers to a coherent commit and
-// the surviving journal (only hashes/paths) plus the restored backup never carry
-// the canary. It stages a redacted candidate, publishes with a fault at the
-// rename step (journal durable), then recovers.
+// canaryRecovery stages a redacted candidate and injects a failure at the
+// publication rename step for the artifact scan.
 func canaryRecovery(t *testing.T, canary string, store state.Store, clock func() time.Time,
 	stageTmp, sourceDir string, res target.Resolved, journalPath, backupRoot string) {
 	t.Helper()
@@ -131,7 +129,7 @@ func canaryRecovery(t *testing.T, canary string, store state.Store, clock func()
 	}
 	cand := canaryStage(t, sourceDir, stageTmp, res)
 	t.Cleanup(func() { _ = cand.Cleanup() })
-	// A clean live managed file (no canary) so its backup is clean.
+	// Use a clean live managed file without the canary.
 	liveDir := filepath.Join(filepath.Dir(journalPath), "live-"+sanitize(canary))
 	livePath := filepath.Join(liveDir, "agent.md")
 	testutil.WriteFile(t, livePath, "---\npolytoken:\n  model: codex/gpt\n---\nbody\n")
@@ -142,24 +140,18 @@ func canaryRecovery(t *testing.T, canary string, store state.Store, clock func()
 	next := prior
 	next.Revision = 6
 	pub := publish.Publisher{
-		Locker: realFlock{path: filepath.Join(filepath.Dir(journalPath), "r.lock")},
-		State:  store, JournalPath: journalPath,
-		Backups:     publish.BackupStore{Root: backupRoot, Limit: 3},
-		ManagedRoot: liveDir, Clock: clock,
-		Fault: faultAt("rename"),
+		Locker:      realFlock{path: filepath.Join(filepath.Dir(journalPath), "r.lock")},
+		State:       store,
+		ManagedRoot: liveDir,
+		Fault:       faultAt("rename"),
 	}
-	tx := publish.Transaction{Prior: prior, Next: next, TargetID: "global", Replacements: []publish.Replacement{{
+	tx := publish.Transaction{Prior: prior, Next: next, TargetID: "global", Replacement: &publish.Replacement{
 		LivePath: livePath, TempPath: tempPath,
 		OldHash: sha256sum(readOrFail(t, livePath)), NewHash: sha256sum(string(candBytes)),
 		Mode: 0o600,
-	}}}
+	}}
 	if _, err := pub.ApplyUnderLock(context.Background(), tx); err == nil {
 		t.Fatal("expected apply to fail at the rename fault")
-	}
-	// Recover to a coherent commit with the fault cleared.
-	pub.Fault = nil
-	if _, _, err := pub.Recover(context.Background(), prior); err != nil {
-		t.Fatalf("recover: %v", err)
 	}
 }
 
@@ -253,7 +245,7 @@ func canaryStage(t *testing.T, sourceDir, stageTmp string, res target.Resolved) 
 	c, err := staging.Builder{
 		TempRoot: stageTmp, AuthMode: staging.AuthInert,
 		Sources: staging.FSMaterializer{GlobalDir: sourceDir},
-	}.Build(context.Background(), res, reconcile.Plan{TargetID: res.ID}, nil)
+	}.Build(context.Background(), res, reconcile.Plan{TargetID: res.ID})
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
@@ -280,14 +272,13 @@ func canaryPublish(t *testing.T, cand staging.Candidate, store state.Store, cloc
 	next.Revision = 4
 	pub := publish.Publisher{
 		Locker: realFlock{path: filepath.Join(root, "lock.lock")}, State: store,
-		JournalPath: journalPath, Backups: publish.BackupStore{Root: backupRoot, Limit: 3},
-		ManagedRoot: liveDir, Clock: clock,
+		ManagedRoot: liveDir,
 	}
-	tx := publish.Transaction{Prior: prior, Next: next, TargetID: res.ID, Replacements: []publish.Replacement{{
+	tx := publish.Transaction{Prior: prior, Next: next, TargetID: res.ID, Replacement: &publish.Replacement{
 		LivePath: livePath, TempPath: tempPath,
 		OldHash: sha256sum(readOrFail(t, livePath)), NewHash: sha256sum(string(candBytes)),
 		Mode: 0o600,
-	}}}
+	}}
 	if _, err := pub.ApplyUnderLock(context.Background(), tx); err != nil {
 		t.Fatalf("publish: %v", err)
 	}

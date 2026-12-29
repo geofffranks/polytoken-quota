@@ -373,61 +373,30 @@ func propExpectedPlan(d policy.Desired, s state.State, target policy.Target, ran
 		plan.Edits = append(plan.Edits, FieldEdit{File: configFile, Path: tf.path, Scalar: &v})
 	}
 
-	for _, def := range target.Definitions {
-		if len(def.Chain) == 0 {
-			continue
-		}
-		sv, ok := survivors(def.Chain)
-		if !ok {
-			return propExpectation{}, false
-		}
-		if len(sv) == 0 {
-			return propExpectation{
-				plan: Plan{TargetID: target.ID, Revision: s.Revision},
-				err:  &EmptyChainError{TargetID: target.ID, File: def.Path, Field: "polytoken.model"},
-			}, true
-		}
-		primary := sv[0].spelling
-		plan.Edits = append(plan.Edits, FieldEdit{File: def.Path, Path: []string{"polytoken", "model"}, Scalar: &primary})
-		rest := make([]string, 0, len(sv)-1)
-		for _, e := range sv[1:] {
-			rest = append(rest, e.spelling)
-		}
-		fb := FieldEdit{File: def.Path, Path: []string{"polytoken", "fallback_models"}}
-		if len(rest) > 0 {
-			fb.Sequence = rest
-		} else {
-			fb.Remove = true
-		}
-		plan.Edits = append(plan.Edits, fb)
+	ids := make([]string, 0, len(d.Providers))
+	for id := range d.Providers {
+		ids = append(ids, string(id))
 	}
-
-	if target.Global {
-		ids := make([]string, 0, len(d.Providers))
-		for id := range d.Providers {
-			ids = append(ids, string(id))
+	sort.Strings(ids)
+	for _, idStr := range ids {
+		id := policy.MappingID(idStr)
+		mapping := d.Providers[id]
+		mode := propMappingMode(d, s, id)
+		bases := make([]string, 0, len(mapping.Models))
+		for base := range mapping.Models {
+			bases = append(bases, base)
 		}
-		sort.Strings(ids)
-		for _, idStr := range ids {
-			id := policy.MappingID(idStr)
-			mapping := d.Providers[id]
-			mode := propMappingMode(d, s, id)
-			bases := make([]string, 0, len(mapping.Models))
-			for base := range mapping.Models {
-				bases = append(bases, base)
+		sort.Strings(bases)
+		for _, base := range bases {
+			enabled := false
+			if mode != state.ModeDisabled {
+				enabled = mapping.Models[base].Enabled
 			}
-			sort.Strings(bases)
-			for _, base := range bases {
-				enabled := false
-				if mode != state.ModeDisabled {
-					enabled = mapping.Models[base].Enabled
-				}
-				plan.Edits = append(plan.Edits, FieldEdit{
-					File:    configFile,
-					Path:    []string{"models", base, "enabled"},
-					Enabled: &enabled,
-				})
-			}
+			plan.Edits = append(plan.Edits, FieldEdit{
+				File:    configFile,
+				Path:    []string{"models", base, "enabled"},
+				Enabled: &enabled,
+			})
 		}
 	}
 

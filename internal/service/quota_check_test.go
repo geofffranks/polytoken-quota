@@ -210,7 +210,7 @@ func TestQuotaCheckIndependentFailurePreservesLastGood(t *testing.T) {
 // TestQuotaCheckReconcileOrdering verifies the reconcile flow follows
 // lock → recover → poll → stage → validate → publish → save-state ordering.
 func TestQuotaCheckReconcileOrdering(t *testing.T) {
-	spy := newQuotaCheckSpy().withTargets("global", validTargetKey)
+	spy := newQuotaCheckSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 20)
@@ -248,7 +248,7 @@ func TestQuotaCheckReconcileOrdering(t *testing.T) {
 		name string
 		idx  int
 	}{
-		{"lock", idxOf("lock")}, {"recover", idxOf("recover")}, {"poll", pollIdx},
+		{"lock", idxOf("lock")}, {"poll", pollIdx},
 		{"stage", stageIdx}, {"validate", validateIdx}, {"publish", publishIdx}, {"save-state", saveIdx},
 	}
 	for _, m := range milestones {
@@ -457,7 +457,7 @@ func TestQuotaCheckReconcileCrashAtSaveBoundaryRealStore(t *testing.T) {
 	}
 	store := seedStateStore(t, prior, true)
 
-	spy := newQuotaCheckSpy().withTargets("global", validTargetKey)
+	spy := newQuotaCheckSpy().withTargets(t, "global", validTargetKey)
 	spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 	spy.Coordinator.State = StoreState{Store: store}
 	spy.Coordinator.Publish = seededPublisher{state: prior}
@@ -598,8 +598,7 @@ func TestQuotaCheckCrashAfterPollBeforeSaveRecoversPrePollState(t *testing.T) {
 		t.Fatalf("expected rejected outcome with save fault: %+v", out)
 	}
 
-	// The transact recover sequence (load durable state, then publisher Recover)
-	// must yield exactly the pre-poll state: no in-memory observation persisted.
+	// Durable state must remain at the pre-poll state: no observation persisted.
 	loaded, err := state.Store{Path: store.Path}.Load()
 	if err != nil {
 		t.Fatalf("load after fault: %v", err)
@@ -607,10 +606,7 @@ func TestQuotaCheckCrashAfterPollBeforeSaveRecoversPrePollState(t *testing.T) {
 	if loaded.Revision != prior.Revision {
 		t.Fatalf("durable revision=%d want pre-poll %d", loaded.Revision, prior.Revision)
 	}
-	recovered, err := pub.Recover(context.Background(), loaded)
-	if err != nil {
-		t.Fatalf("publisher recover after fault: %v", err)
-	}
+	recovered := loaded
 	if recovered.Revision != prior.Revision {
 		t.Fatalf("recovered revision=%d want pre-poll %d", recovered.Revision, prior.Revision)
 	}

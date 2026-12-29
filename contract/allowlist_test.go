@@ -178,7 +178,7 @@ func TestAllowlistContractValidatesManagedSurface(t *testing.T) {
 	globalDir := filepath.Join(t.TempDir(), "global")
 	writeAllowlistFixture(t, globalDir, true)
 	res := target.Resolved{ID: "global", CanonicalRoot: globalDir, Global: true}
-	c := staged(t, globalDir, "", reconcile.Plan{TargetID: res.ID}, res)
+	c := staged(t, globalDir, reconcile.Plan{TargetID: res.ID}, res)
 	assertForeignAbsent(t, c)
 	// The managed surface is present in the staged tree.
 	for _, rel := range []string{"facets/x.md", "subagents/y.md"} {
@@ -211,7 +211,7 @@ func TestAllowlistContractInvalidModelRefFailsDoctor(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := target.Resolved{ID: "global", CanonicalRoot: globalDir, Global: true}
-	c := staged(t, globalDir, "", reconcile.Plan{TargetID: res.ID}, res)
+	c := staged(t, globalDir, reconcile.Plan{TargetID: res.ID}, res)
 	_, dOut, _, dCode := runProductionPair(t, bin, c)
 	if dCode == 0 {
 		t.Fatalf("doctor passed with an unknown model reference in a staged subagent:\ndoctor:\n%s", dOut)
@@ -238,7 +238,7 @@ func TestAllowlistContractInvalidModelRefFailsDoctor(t *testing.T) {
 // layers resolve to the project's file in the staged trees, and the pair still
 // validates. This pins static expectation only — resolver parity for same-name
 // definitions in different trees is explicitly not claimed.
-func TestAllowlistContractCollisionProjectWins(t *testing.T) {
+func TestAllowlistContractUsesGlobalDefinition(t *testing.T) {
 	bin := polytokenBin(t)
 	if bin == "" {
 		t.Skip("set POLYTOKEN_CONTRACT_BIN (or POLYTOKEN_BIN) for the supported-binary contract")
@@ -265,15 +265,15 @@ func TestAllowlistContractCollisionProjectWins(t *testing.T) {
 		[]byte(allowlistDefinition("shared", "sol")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := target.Resolved{ID: "project", CanonicalRoot: projectDir, Global: false}
-	c := staged(t, globalDir, projectDir, reconcile.Plan{TargetID: res.ID}, res)
-	// Static expectation: the staged rel path carries the PROJECT content.
+	res := target.Resolved{ID: "global", CanonicalRoot: globalDir, Global: true}
+	c := staged(t, globalDir, reconcile.Plan{TargetID: res.ID}, res)
+	// The global definition is staged even when another project has the same path.
 	data, err := os.ReadFile(filepath.Join(c.ConfigDir, "subagents", "shared.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "model: sol") || strings.Contains(string(data), "model: glm") {
-		t.Fatalf("collision did not resolve project-over-global:\n%s", data)
+	if !strings.Contains(string(data), "model: glm") || strings.Contains(string(data), "model: sol") {
+		t.Fatalf("staged definition did not retain global content:\n%s", data)
 	}
 	vOut, dOut, vCode, dCode := runProductionPair(t, bin, c)
 	if vCode != 0 {

@@ -13,8 +13,7 @@ import (
 
 // TestPrepareHistoryQualification verifies that BuildPrepareResult correctly
 // identifies which managed files have proven byte-level changes by comparing
-// staged candidate hashes against live files, and that ChangedEdits and
-// Replacements are filtered accordingly.
+// staged candidate hashes against live files, and filters ChangedEdits accordingly.
 func TestPrepareHistoryQualification(t *testing.T) {
 	liveDir := t.TempDir()
 	stagedDir := t.TempDir()
@@ -70,12 +69,6 @@ func TestPrepareHistoryQualification(t *testing.T) {
 			t.Error("definitions/provider.yaml edits should be excluded from ChangedEdits")
 		}
 	}
-
-	// Replacements: equal-hash entries dropped.
-	// 3 unique files → 3 raw replacements, but provider.yaml has equal hash → dropped.
-	if len(result.Replacements) != 2 {
-		t.Fatalf("Replacements: got %d, want 2 (provider.yaml dropped, equal-hash)", len(result.Replacements))
-	}
 }
 
 // TestPrepareNoProvenChange verifies that when all staged files match live
@@ -105,9 +98,6 @@ func TestPrepareNoProvenChange(t *testing.T) {
 	if len(result.ChangedEdits) != 0 {
 		t.Errorf("ChangedEdits should be empty, got %d", len(result.ChangedEdits))
 	}
-	if len(result.Replacements) != 0 {
-		t.Errorf("Replacements should be empty (all equal-hash), got %d", len(result.Replacements))
-	}
 }
 
 // TestPrepareEmptyPlan verifies that an empty plan produces a valid result
@@ -122,25 +112,6 @@ func TestPrepareEmptyPlan(t *testing.T) {
 	}
 	if !result.PlanComputed {
 		t.Error("PlanComputed should be true even for an empty plan")
-	}
-}
-
-// TestDropEqualHashReplacements verifies that equal-hash entries are dropped
-// while differing-hash entries are retained.
-func TestDropEqualHashReplacements(t *testing.T) {
-	zero := [32]byte{}
-	nz := [32]byte{1}
-	reps := []publishReplacement{
-		{LivePath: "a", OldHash: zero, NewHash: zero}, // equal → dropped
-		{LivePath: "b", OldHash: zero, NewHash: nz},   // differ → kept
-		{LivePath: "c", OldHash: nz, NewHash: nz},     // equal → dropped
-	}
-	out := DropEqualHashReplacements(reps)
-	if len(out) != 1 {
-		t.Fatalf("DropEqualHashReplacements: got %d, want 1", len(out))
-	}
-	if out[0].LivePath != "b" {
-		t.Errorf("expected LivePath b, got %s", out[0].LivePath)
 	}
 }
 
