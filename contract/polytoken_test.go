@@ -195,12 +195,17 @@ func testDisabledFallback(t *testing.T, bin string) {
 	res := disabledFallbackRes(t)
 	work := t.TempDir()
 	env := isolateEnv(t, work)
-	// The global agent references a disabled/unknown model. Stage it so the
-	// candidate resolves the failing reference inside staging.
-	plan := reconcile.Plan{TargetID: "global", Edits: []reconcile.FieldEdit{
-		{File: "subagents/global.md", Path: []string{"polytoken", "fallback_models"}, Sequence: []string{"glm"}},
-	}}
-	c := staged(t, res.CanonicalRoot, plan, res)
+	// The global fixture already references the disabled model; staging copies
+	// the definition without editing it.
+	c := staged(t, res.CanonicalRoot, reconcile.Plan{TargetID: "global"}, res)
+	definition, err := os.ReadFile(filepath.Join(c.ConfigDir, "subagents", "global.md"))
+	if err != nil || !strings.Contains(string(definition), "fallback_models:\n    - glm") {
+		t.Fatalf("disabled-fallback: staged definition missing fallback: %v", err)
+	}
+	config, err := os.ReadFile(filepath.Join(c.ConfigDir, "config.yaml"))
+	if err != nil || !strings.Contains(string(config), "enabled: false") {
+		t.Fatalf("disabled-fallback: staged config missing disabled model: %v", err)
+	}
 	// config validate passes (syntactically valid config).
 	if code := runCommand(t, bin, env, c, work, "config", "validate"); code != 0 {
 		t.Fatalf("disabled-fallback: config validate should pass, got exit %d", code)
