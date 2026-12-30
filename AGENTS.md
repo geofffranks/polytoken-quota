@@ -42,7 +42,7 @@ The seven repository automation surfaces are:
 - **Dependabot Auto-Merge** (`.github/workflows/dependabot-auto-merge.yml`): metadata-only patch/minor dependency updates with auto-merge.
 - **Go Version Bump** (`.github/workflows/go-version-bump.yml`): Monday `10:00 UTC` plus manual dispatch; update `go.mod`, `go.sum`, and documentation through an auto-merged pull request.
 - **Dependabot** (`.github/dependabot.yml`): weekly Go module and GitHub Actions update proposals.
-- **Property Discovery** (`.github/workflows/property-discovery.yml`): Wednesday `06:17 UTC` and manual replay; bounded filesystem history tests on Linux/macOS, Linux Rapid/fuzz expansion, safe metadata artifacts, and an isolated trusted reporter job.
+- **Property Discovery** (`.github/workflows/property-discovery.yml`): Wednesday `06:17 UTC` and manual replay; Linux Rapid/fuzz expansion, safe metadata artifacts, and an isolated trusted reporter job.
 
 Before relying on weekly automation, a maintainer must manually create the first stable `vX.Y.Z` GitHub release and matching repository tag, then manually dispatch **Release** with that tag to publish its archives. The weekly workflow deliberately refuses to create the first release. If the Release workflow cannot be dispatched, create the release and run the release packaging workflow manually from its `workflow_dispatch` input; do not remove the first-release guard.
 
@@ -82,17 +82,17 @@ Contract tests invoke the real Polytoken binary against complete private staging
   diagnostics and command output. Transient staging is the sole narrowly scoped
   exception and must be private and always deleted.
 - **Scoped daemon interaction.** The host binary (`init`, `status`, `check`,
-  `reconcile`, `routing`, `doctor`, `history`, `select`, `select-eval`,
-  `install-hook`) never contacts, inspects, or signals any live Polytoken
-  daemon or session. The sole exception is the operator-installed
-  `notice-hook` subcommand: it acts only on its **own** session's daemon, via
-  the documented loopback HTTP API, with that session's own credential, and
-  only between turns (a 409 turn-in-flight reply is skipped, never forced).
-  `on_change` actions are operator-configured absolute executables executed
-  host-side after state commit, outside the mutation lock, in a sanitized
-  environment — strictly opt-in, no shell fragments, no notice-content
-  interpolation. Diagnostics must not imply broader live-session inspection
-  or control than this.
+  `reconcile`, `routing`, `doctor`, `history`, `select`, `select-eval`) never
+  contacts, inspects, or signals any live Polytoken daemon or session, and
+  never inspects unrelated sessions. The sole exception is the best-effort
+  post-commit session reload (`check --reconcile --reload-sessions`, and
+  manual provider toggles after a real committed enabled change): it
+  discovers live local sessions via `polytoken sessions --format json` (a
+  host-side registry read whose stale cleanup of dead entries is part of the
+  documented exception) and POSTs `/reload` to each discovered session's own
+  loopback daemon with that session's own credential. The ban on unrelated
+  inspection or signaling is retained. Diagnostics must not imply broader
+  live-session inspection or control than this.
 - **Scoped ownership.** Modify only exact managed fields in the configured global
   `config.yaml`. Never scan arbitrary workspace roots or adopt new files implicitly.
 - **Validation isolation.** Validate against a complete standalone staging root with

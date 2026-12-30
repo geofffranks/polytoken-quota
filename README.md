@@ -128,8 +128,6 @@ providers:
   team-llm: {}
 global:
   root: /home/user/.config/polytoken
-operational:
-  notice_path: /shared/polytoken-quota/notice.json
 ```
 
 Reserve and exhausted/disabled quota gate a provider off; recovery restores only the baseline the quota process recorded and still owns. A hand-edit to the managed `providers.<id>.enabled` field does not outrank a held gate: while quota holds a claim, a manual re-enable is overridden on the next pass (the gate re-applies its held-off value and keeps the claim, with the recorded baseline untouched), and the sanctioned path to keep a gated provider on is `routing enable <id>` (which releases the claim) or the `quota_gate: {enabled: false}` suspension. Setting `quota_gate: {enabled: false}` inside a provider's `quota` block suspends this automatic quota gating for that provider: an out-of-quota observation never plans a disable, and a provider quota had gated off is re-enabled on the next pass, while `status` and `doctor` keep reporting the raw out-of-quota state and name the suspension (`quota_gate_suspended` on the status provider projection, a `quota-gate-suspended` doctor finding). The signal gate (`signal_gate`, `keep_enabled`) is a separate axis and still applies, and only an explicit `routing disable` turns an exempt provider off. Groups, tier defaults, model enabled flags, and facet/subagent assignments remain operator-owned. Same-name global and project groups have been observed to concatenate global leaves before project leaves while retaining duplicates; this mode does not select or promise a specific remaining model. When migrating from legacy policy, old quota-authored chains and model flags remain in Polytoken as operator-owned edits; review `init --provider-only --preview` before applying. See the [configuration reference](docs/configuration.md#policy-modes-legacy-and-provider-only).
@@ -482,25 +480,23 @@ Offline repository tests verify protocol handling, selection, persistence bounda
 | `select --policy PATH --phase NAME [--difficulty TIER | --min-difficulty TIER] [--exclude-family NAME] [--refresh] [--json]` | Recommend a candidate; automatic mode reads stdin, explicit tier stays local. |
 | `select-eval --policy PATH --fixtures PATH --live [--json]` | Operator-authorized rubric evaluation; never invoked by normal selection or tests. |
 | `status [--json]` | Show the merged quota and routing view: routing enablement, one global last-checked time, every configured mapping's status/reason, raw per-window quota numbers, next resets, compact target/source route rows with first desired/effective models, and a pending-config warning pointing at `doctor`. `--json` additionally retains ranking fields, route provenance, and complete desired/effective chains. |
-| `check [--provider <id>] [--reconcile] [--json] [--quiet]` | Poll quota once; optionally filter a mapping, reconcile after saving (including provider-only gating), emit JSON, or suppress all output (for cron/launchd/systemd). |
+| `check [--provider <id>] [--reconcile] [--reload-sessions] [--json] [--quiet]` | Poll quota once; optionally filter a mapping, reconcile after saving (including provider-only gating), ask live local sessions to reload after a committed provider enabled change (`--reload-sessions`, opt-in), emit JSON, or suppress all output (for cron/launchd/systemd). |
 | `reconcile [--dry-run [--keep-staging]] [--verbose]` | Reconcile managed fields; in provider-only mode gates enrolled providers after staged validation of the composed candidate. Quiet by default. `--keep-staging` is dry-run only; retained candidates may contain merged configuration. |
 | `routing enable <mapping-id>` | Enable a provider mapping (clear manual disable). Overrides `keep_enabled` (the keep_enabled flag constrains automatic gating only). |
 | `routing disable <mapping-id>` | Disable a provider mapping (hard exclusion). Overrides `keep_enabled`: an explicit operator disable works even on a keep_enabled provider. |
 | `routing reset` | Clear all manual disables while preserving automatic observations. |
 | `doctor [--json]` | Run configuration, quota, and persisted-error diagnostics. |
 | `history [--limit N] [--revision N] [--json]` | Show the meaningful provider/routing event timeline. `--limit` (1–100, default 20) limits event rows; `--revision` shows all events for one revision; `--json` emits deterministic structured events. |
-| `install-hook [--config-dir DIR] [--handler-path PATH] [--notice PATH] [--dry-run] [--remove]` | Install or remove the in-session Polytoken hook entries (see below). |
-| `notice-hook [--notice PATH]` | Internal: handle one in-session hook event. Invoked by the installed hooks, not for direct use. |
 
 The `routing` commands manage per-mapping routing state. The top-level `routing.enabled` field in `desired.yaml` is edited in place by the routing toggle, which tolerates YAML anchors, aliases, and merge keys anywhere else in the file (see [Configuration](#configuration)).
 
-Existing commands use `0` for an accepted clean result, `1` for a rejected request or diagnostic failure, and `2` for an accepted operation with a pending provider, quota, target, or validation problem. `check --json` and `status --json` emit one sanitized structured envelope for accepted and rejected requests.
+Existing commands use `0` for an accepted clean result, `1` for a rejected request or diagnostic failure, and `2` for an accepted operation with a pending provider, quota, target, validation problem, or post-commit session reload failure. `check --json` and `status --json` emit one sanitized structured envelope for accepted and rejected requests.
 
 For `select`, `0` means `confirmed`; `2` means `uncertain`, `no_selection`, or `assessment_unavailable`; `1` means a fatal input/configuration/state error. Inspect status before using a recommendation: uncertainty is not known availability. For `select-eval`, `0` means every fixture matched, `2` means mismatches, unavailable assessments, or policy-rejected cases, and `1` means invalid input/configuration or cancellation. Mocked tests do not establish Jev quality; the operator must review an explicitly authorized live evaluation before adoption.
 
 ## Meaningful event history
 
-`polytoken-quota history` is a newest-first timeline of meaningful provider and routing events, not a generic reconcile counter. It records quota low/reached/reset transitions, provider failures/recoveries, manual disable/enable/reset actions, ignored stale hooks, quota-poll failures, and routing changes such as rank, eligibility, signal explanation, or peak/off-peak changes. Unchanged quota observations and unchanged routing decisions are suppressed.
+`polytoken-quota history` is a newest-first timeline of meaningful provider and routing events, not a generic reconcile counter. It records quota low/reached/reset transitions, provider failures/recoveries, manual disable/enable/reset actions, quota-poll failures, and routing changes such as rank, eligibility, signal explanation, or peak/off-peak changes. Unchanged quota observations and unchanged routing decisions are suppressed.
 
 ```text
 EVENT HISTORY
@@ -520,7 +516,7 @@ polytoken-quota history --revision 42      # all events attached to revision 42
 polytoken-quota history --json             # deterministic structured event JSON
 ```
 
-`--revision` is the forensic view for one state revision and includes every event recorded for that revision. Valid stale or duplicate hooks are durably recorded as `IGNORED` audit events without changing provider state or target files and return exit `0` after the event is saved. Malformed, contradictory, unknown, or ambiguous hook input is rejected with exit `1`. Accepted operations with pending targets or provider problems retain exit `2`.
+`--revision` is the forensic view for one state revision and includes every event recorded for that revision. Accepted operations with pending targets or provider problems retain exit `2`.
 
 History queries are strictly read-only: they load `state.json` without acquiring the mutation lock, reading live Polytoken files, or saving. On the first later mutating command after the schema upgrade, obsolete reconcile-history records are discarded and the new event-history model is written; operational provider state, manual controls, routing snapshots, and target outcomes are preserved. The history query itself never rewrites or deletes state.
 
@@ -617,6 +613,8 @@ The last two rows show the difference from the old pace ranking. Both have used 
 
 The utility does not install, start, stop, or control timers. Set up scheduling manually and choose a cadence permitted by each provider. If desired, add jitter in the external scheduler or wrapper so multiple machines do not poll at once.
 
+The `--reload-sessions` flag is opt-in: include it only when scheduled passes should ask live local sessions to reload after a committed provider enabled change (see [Change propagation to running sessions](#change-propagation-to-running-sessions)).
+
 Example launchd user agent (adjust the binary and utility-home paths):
 
 ```xml
@@ -624,7 +622,7 @@ Example launchd user agent (adjust the binary and utility-home paths):
 <plist version="1.0"><dict>
   <key>Label</key><string>com.example.polytoken-quota</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/local/bin/polytoken-quota</string><string>check</string><string>--reconcile</string><string>--quiet</string>
+    <string>/usr/local/bin/polytoken-quota</string><string>check</string><string>--reconcile</string><string>--reload-sessions</string><string>--quiet</string>
   </array>
   <key>StartInterval</key><integer>1800</integer>
 </dict></plist>
@@ -636,7 +634,7 @@ Example systemd user timer:
 # ~/.config/systemd/user/polytoken-quota.service
 [Service]
 Type=oneshot
-ExecStart=%h/go/bin/polytoken-quota check --reconcile --quiet
+ExecStart=%h/go/bin/polytoken-quota check --reconcile --reload-sessions --quiet
 
 # ~/.config/systemd/user/polytoken-quota.timer
 [Timer]
@@ -648,137 +646,78 @@ Persistent=true
 Example cron entry (run `crontab -e`):
 
 ```cron
-*/30 * * * * /usr/local/bin/polytoken-quota check --reconcile --quiet
+*/30 * * * * /usr/local/bin/polytoken-quota check --reconcile --reload-sessions --quiet
 ```
 
 ## Change propagation to running sessions
 
-Host commands never contact Polytoken daemons. A committed managed-field change
-publishes a small tool-neutral notice at `operational.notice_path` (default
-`~/.local/polytoken-quota/notice.json`, atomically written and never containing
-credentials). Legacy notices carry route facts; provider-only notices carry
-only provider IDs and enabled status. Two opt-in delivery mechanisms can
-consume the notice:
+Host commands never contact, inspect, or signal any live Polytoken daemon or
+session — with one operator-facing exception: after a committed **provider
+enabled** change, an opt-in post-commit reload asks live local sessions to
+reload. The trigger is the proven `providers.<id>.enabled` field change in the
+committed pass:
 
-**In-session convergence (opt-in).** `polytoken-quota install-hook` installs
-three entries into Polytoken's `hooks.json` (backup kept, unrelated entries
-untouched, `--remove` to uninstall, `--dry-run` to preview). This feature is
-opt-in: if `hooks.json` is absent or contains no managed quota hook registrations,
-`doctor` reports no hook warning. If at least one managed registration remains
-but the full set is missing entries or has outdated events/handler commands,
-`doctor` warns and suggests `polytoken-quota install-hook` to update it. If
-`hooks.json` cannot be read or validated, `doctor` emits a separate sanitized
-warning to inspect and repair that file before running `install-hook` (which
-refuses malformed configuration). It accepts a custom handler executable path
-when the managed invocation arguments match. The expected notice path comes from
-`operational.notice_path` (or its default); if `--notice` was used only for
-installation and is not reflected in policy, doctor cannot infer that override
-and may warn until the path is made persistent. The handler is
-the `notice-hook` subcommand, which acts only on its **own** session's daemon
-via the documented loopback API with that session's own credential:
+- `check --reconcile --reload-sessions` — the opt-in scheduled-job form.
+- `routing enable <provider>` / `routing disable <provider>` in provider-only
+  mode — manual toggles reload after a committed enabled change with no flag.
 
-- At `session_start`, the hook records the first valid notice as this session's
-  baseline without requesting daemon state or reload. `pre_user_prompt` provides
-  a fallback; if neither has observed a valid notice, the first valid post-turn
-  observation also establishes the baseline without reload. Missing or malformed
-  notices do not initialize it. This is an observation boundary, not proof of the
-  exact configuration-load instant: changes between startup and first observation
-  can be absorbed into the baseline. The same policy applies to existing sessions
-  that newly pick up the hook. Legacy state with a nonzero consumed revision
-  preserves that evidence and initializes the baseline from it, so a newer notice
-  remains eligible. Baseline and consumed revision are separate persisted fields;
-  initializing the baseline does not claim a reload was applied.
-- After a model turn, a notice newer than both this session's baseline and consumed
-  revision first checks its own daemon's activity. An explicit idle signal (`turn_in_flight: false`) with no
-  provider wait permits reload. Missing or null legacy activity is not idle:
-  when there is no provider wait, the hook makes one `/sync` and `/sync/summary`
-  observation of the same daemon. Both must use version 1 and match on epoch and
-  cursor; the summary must explicitly report no busy turn or attention, and the
-  snapshot must report no turn in flight (deployed daemons omit the turn field
-  when idle, so an absent or null turn is accepted), an empty input queue and no
-  pending questions.
-  Required idle fields must be present and correctly typed. Active, unresolved,
-  malformed, oversized, unavailable or mismatched state defers reload without
-  changing the consumed marker. A later post-model-turn event can retry; there is
-  no polling worker or guarantee that such an event will observe idle.
-  The activity check has a five-second total deadline and at most three GETs.
-  `/state` is bounded to 32 KiB and each authority response to 256 KiB. Raw state,
-  including environment, is never logged or persisted.
-  The idle check and reload are separate requests, not an atomic guarantee. The
-  installed API documents no no-queue request flag, so a turn starting between them
-  can still cause queue acceptance. A busy-turn `409` leaves the marker unchanged;
-  HTTP `200` still advances it, even for an unexpectedly queued reload or partial
-  subsystem failure. HTTP acceptance is not proof of eventual application.
-  Reloading does not restart or compact the session. Prompt hooks accept without
-  blocking and provider-only notices do not claim a particular model change or
-  fallback.
-- Provider-only notices report the provider IDs and enabled status involved in
-  the committed change. They do not identify a serving model, assert a forced
-  switch, or guarantee which group leaf Polytoken will choose. The pinned
-  synthetic contract suite proves successful next-turn continuation for its
-  covered routes; this is not a promise for every configuration or provider.
+A no-change pass means no action: no flex prep, no discovery, no reloads.
+Multiple changed providers in one pass mean exactly one flex-prep run and one
+reload round. Legacy chain-manage paths (`init`, `reconcile`, legacy-mode
+check/toggles, `routing set|clear`) commit `models.<base>.enabled` chain
+edits, not provider enabled-state changes, and never reload — that is the
+documented scope boundary, not a gap. Provider-only `routing reset` is
+unsupported, so it never triggers either.
 
-**Hook diagnostics.** Each invocation writes best-effort JSON-lines records to
-`<sessions-dir>/<session-id>/polytoken-quota/diagnostics.jsonl`; the default exact
-location is `~/.local/share/polytoken/sessions/<session-id>/polytoken-quota/diagnostics.jsonl`,
-beside `state.json` (not in the `sessions-v1` runtime-artifact directory). Diagnostics
-never go to stdout or stderr; prompt JSON and silent fail-open behavior are unchanged.
-A stale post-turn notice adds one own-session activity request before reload,
-plus at most two authority requests for inconclusive legacy activity. The fixed
-reason `idle` identifies explicit legacy idle; `idle_authority` identifies an idle
-paired authority observation. Authority deferrals use `authority_` reason codes;
-no epoch, cursor, queue content or question content enters diagnostics. Prompt hooks
-and baseline/already-consumed revisions make no activity request. State transitions
-use a separate nonblocking per-session lock and atomic replacement; a competing
-handler skips rather than waiting or overwriting another handler's consumption.
-A genuinely missing state file can initialize. Existing unreadable or corrupt state
-records a `state_recovery` problem without overwrite or reload; repair it before
-convergence can resume. A failed baseline write makes no HTTP request and leaves
-initialization for a later event. State transitions use the same owned/private,
-rooted session and quota directory checks as diagnostics. Unsafe session IDs or
-directories and symlinked, hardlinked, non-regular, non-private or foreign-owned
-state/lock files skip the transition without daemon requests; blocking hooks still
-allow/accept. Diagnostics are best effort and may be unavailable for the same
-filesystem problem.
+When a pass commits a real enabled change, this single-pass sequence runs
+**outside the write lock**:
 
-Records include an invocation ID, UTC timestamps, Go build version and available VCS
-revision/modified status, hook start/finish, notice and state revisions/check reasons,
-startup/credential availability reasons, activity-check duration/status and fixed
-deferral reasons, reload request/result duration and HTTP status, marker write
-result, and prompt warning categories/counts. A queued HTTP `200` after the idle
-check has the distinct reason `http_200_queued_unexpected`. Reload summaries
-retain only `queued`, failed-subsystem counts and allowlisted subsystem names/boolean
-change flags. Unknown failed names are counted, not retained. At most 32 KiB of a
-response is captured for parsing; empty, invalid, oversized and unreadable bodies
-receive fixed reason codes. Raw bodies, error/detail text, paths, tokens, environment,
-model names, notices and prompt/warning text are never logged. A queued response
-records acceptance only; it does not establish eventual application.
+1. **Flex prep.** If `prepare-flex-config` is on `PATH`, run it once under a
+   bounded timeout (60s, single attempt, no shell). Flex is derived config —
+   never another reconciler write target; absence is a documented no-op, not
+   an error. A flex failure is surfaced but never skips the reload: the
+   enabled change is committed truth, and flex is derived and transient.
+2. **Session discovery.** Run `polytoken sessions --format json` under its own
+   bounded deadline (10s). The output is parsed defensively because the
+   Polytoken binary is independently versioned: a non-JSON or unparseable
+   document is a surfaced discovery failure with zero reloads; an empty array
+   is a successful zero-session pass; each record is validated independently —
+   a malformed record is dropped and surfaced as its own failure, never
+   skipping healthy neighbors.
+3. **Per-session reload.** For each discovered session, read the token from
+   that session's own `credential_file_path` and `POST /reload` to
+   `http://127.0.0.1:<port>` with that session's own
+   `Authorization: Bearer` credential (5s client timeout; redirects are never
+   followed — a `3xx` is that session's failure). `200` is accepted, including
+   `queued: true`, which counts as accepted (accepted for execution after the
+   current turn). `409` (turn in flight / reload already queued / reload
+   blocked by queued input), `422` (configured dynamic default model
+   unavailable), `401` (bad credential), and transport failures are surfaced
+   per session with fixed reason codes. One session's failure never skips the
+   others; there are no retries.
 
-The quota directory must be private (`0700`); diagnostic and lock files use `0600`.
-Directories/files must belong to the current user, and session/root directories
-must not be group/world-writable. Unsafe session IDs, symlinked session/quota
-directories, and symlinked, hardlinked, non-regular, non-private or already oversized
-diagnostic files disable logging silently. A nonblocking
-cross-process lock covers complete record writes and rotation; contention may drop
-records rather than delay the hook waiting for another invocation. The current file
-and one previous file (`diagnostics.jsonl.1`) are each bounded to 64 KiB. Logging
-failure has no stdout/stderr fallback and does not change reload, marker or prompt
-policy. Logs are local per-session troubleshooting evidence, not an audit trail.
+**Surfacing.** The reload report renders after the mutation output: flex-prep
+status, discovery status, then one line per session (`accepted` / `queued` /
+`failed: <fixed reason>`). `--json` adds an optional `reload` section to the
+mutation envelope. Reload, flex, or discovery failures set the outcome's
+`problem` and map to exit `2` ("accepted with problem") through the existing
+exit mapping; the committed quota edit is never failed or rolled back. Under
+`--quiet` output stays suppressed and the exit code is the only channel.
+Manual toggles keep reporting their committed edit; a reload failure changes
+their exit from `0` to `2`.
 
-Because agent containers each run their own loopback-only daemon, the notice
-path must be visible inside them: bind-mount `~/.local/polytoken-quota` at
-the same path (the install output reminds you), or point
-`operational.notice_path` at an already-shared location. The handler binary
-must likewise exist at the `--handler-path` inside containers (for example
-`/home/dev/bin/polytoken-quota`).
+**Best effort.** There is no convergence guarantee, no per-session tracking,
+no durable retry queue, no daemon restart, and no hook fallback. Tokens,
+credential contents, response bodies, and subprocess stderr never reach any
+output — every reason is a fixed code.
 
-**Host-side actions (opt-in).** The `operational.on_change` list (see
-[docs/configuration.md](docs/configuration.md)) runs operator-configured
-absolute executables on the host after a committed change, with the notice
-JSON on stdin — the generic hook for reconfiguring other CLIs or notifying
-yourself. Failures are recorded as events and never affect reconciliation.
+**Side effects to know about:**
 
-Changing provider availability may affect which configured group leaves are
-usable. An installed hook asks each session's own daemon to reload after a turn;
-it does not issue a model-selection request or block a prompt. Provider-only
-mode does not promise a particular fallback or surface a drift reminder.
+- A reload can pick up unrelated settings and can change a session's active
+  model; that is inherent to reloading and is accepted.
+- A stale session (listed live, but its daemon died before the reload) surfaces
+  a transport failure and is harmless; the `sessions` listing itself
+  stale-cleans dead registry entries as a side effect.
+- Changing provider availability may affect which configured group leaves are
+  usable; the reload does not issue a model-selection request or block a
+  prompt, and provider-only mode does not promise a particular fallback.
