@@ -19,6 +19,7 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/publish"
 	"github.com/geofffranks/polytoken-quota/internal/reconcile"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	"github.com/geofffranks/polytoken-quota/internal/routing"
 	"github.com/geofffranks/polytoken-quota/internal/staging"
 	"github.com/geofffranks/polytoken-quota/internal/state"
@@ -47,6 +48,12 @@ type Coordinator struct {
 	// It is nil-safe: QuotaCheck reports an error when it is unset. Production
 	// wires the real adapter-backed poller; tests inject a fake.
 	QuotaPoller QuotaPoller
+	// Reloader performs the best-effort post-commit session reload after a
+	// committed provider enabled change (check --reconcile
+	// --reload-sessions, or a provider-only manual toggle). It runs outside
+	// the mutation lock. It is nil-safe: no reload runs when unset.
+	// Production wires reload.Executor; tests inject a spy.
+	Reloader reload.SessionReloader
 	// tracer is the observability seam that records each transaction step. It
 	// is nil in production; tests inject a recording tracer.
 	tracer Tracer
@@ -81,6 +88,10 @@ type transactionInput struct {
 	// Reconcile is set by QuotaCheck to trigger the full stage/validate/publish
 	// flow after observations are applied.
 	Reconcile bool
+	// ReloadSessions is the QuotaCheck opt-in (--reload-sessions): after a
+	// committed pass proves a real providers.<id>.enabled change, run the
+	// best-effort session reload outside the mutation lock.
+	ReloadSessions bool
 	// Verbose requests the verbose reconcile trace in target outcomes.
 	Verbose bool
 	// ExistingPolicy is set by the init preflight when desired.yaml already
@@ -164,10 +175,12 @@ func (c *Coordinator) Reset(ctx context.Context) Outcome {
 // observations through the locked transaction path. A failed attempt never
 // replaces the last usable QuotaSnapshot; provider failures are isolated. With
 // reconcile true it also runs the full stage/validate/publish pipeline against
-// the freshly observed state. The provider filter, when non-empty, restricts
-// polling to one mapping.
-func (c *Coordinator) QuotaCheck(ctx context.Context, provider string, reconcile bool) Outcome {
-	return c.transact(ctx, txQuotaCheck, transactionInput{Provider: provider, Reconcile: reconcile})
+// the freshly observed state. With reloadSessions true and a proven committed
+// providers.<id>.enabled change it also runs the best-effort session reload
+// after the mutation lock is released. The provider filter, when non-empty,
+// restricts polling to one mapping.
+func (c *Coordinator) QuotaCheck(ctx context.Context, provider string, reconcile, reloadSessions bool) Outcome {
+	return c.transact(ctx, txQuotaCheck, transactionInput{Provider: provider, Reconcile: reconcile, ReloadSessions: reloadSessions})
 }
 
 // --- the common locked transaction path -------------------------------------
@@ -223,12 +236,12 @@ func (c *Coordinator) transact(ctx context.Context, kind transactionKind, in tra
 	}
 
 	out := c.dispatchTransact(ctx, loaded, in, kind, initExisting)
-	// Release the advisory lock before post-commit on_change execution so
-	// slow operator-configured actions never hold off concurrent mutating
-	// commands past Operational.LockWait.
+	// Release the advisory lock before post-commit work so slow follow-through
+	// never holds off concurrent mutating commands past Operational.LockWait.
 	unlocked = true
 	c.step("unlock")
 	_ = unlock()
+	out = c.maybeReloadSessions(ctx, kind, in, out)
 	c.runPendingOnChange(ctx)
 	return out
 }

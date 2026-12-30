@@ -22,6 +22,7 @@ import (
 	"github.com/geofffranks/polytoken-quota/internal/cli"
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/publish"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	"github.com/geofffranks/polytoken-quota/internal/selection"
 	"github.com/geofffranks/polytoken-quota/internal/service"
 	"github.com/geofffranks/polytoken-quota/internal/staging"
@@ -266,6 +267,7 @@ func newCoordinator(cfg config) *service.Coordinator {
 		Publish:      adapter,
 		Sources:      policy.FilesystemSourceReader{GlobalDir: cfg.GlobalDir, DesiredPath: cfg.DesiredPath},
 		QuotaPoller:  service.NewQuotaPoller(),
+		Reloader:     reload.Executor{Binary: cfg.PolytokenBin},
 	}
 }
 
@@ -295,7 +297,7 @@ type selectionRefresh struct {
 }
 
 func (r selectionRefresh) RefreshQuota(ctx context.Context) error {
-	out := r.coord.QuotaCheck(ctx, "", false)
+	out := r.coord.QuotaCheck(ctx, "", false, false)
 	if out.Accepted {
 		return nil
 	}

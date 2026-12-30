@@ -2,7 +2,7 @@ package cli
 
 // Public-surface guard (AC.11): proves the source/help/output contain no
 // obsolete public path (removed commands hook/sync/quota/state) and no
-// running-session restart/reload advisory. It complements the lower-level
+// running-session restart advisory. It complements the lower-level
 // safety suites (TestNoProcessControl); it only scans non-test source so its
 // own banned-fragment list does not create a self-referential false positive.
 
@@ -23,24 +23,26 @@ import (
 // boundaries so they do not match legitimate substrings (e.g. "reload" inside
 // "preloaded"); identifiers are matched verbatim.
 //
-// Policy note: under the scoped-daemon-interaction boundary (AGENTS.md), the
-// internal/notice package legitimately implements a session-scoped reload
-// (its own daemon, loopback API, between turns). The advisory ban therefore
-// excludes internal/notice and keeps applying everywhere else — status,
-// doctor, and CLI diagnostics must never tell the user to restart or reload
-// sessions.
+// Policy note: LAP-414 made the session reload a sanctioned, operator-facing
+// operation (check --reconcile --reload-sessions and manual provider toggles
+// after a committed provider enabled change), so "reload" is legitimate
+// documented vocabulary in the reload mechanism and its callers. The
+// remaining advisory bans still apply everywhere: status, doctor, and CLI
+// diagnostics must never tell the user to restart sessions. internal/notice
+// (the retired former mechanism) stays excluded from the scan until its
+// retirement removes the package.
 var bannedAdvisoryFragments = []string{
 	"running_session_advisory",
 	"RunningSessionAdvisory",
 	`\brestart\b`,
-	`\breload\b`,
 	`already-running`,
 	`may retain pre-reconciliation`,
 }
 
 // advisoryExcludedDirs are the internal/ packages exempt from the advisory
-// scan: internal/notice implements the sanctioned session-scoped reload
-// mechanism and necessarily names it.
+// scan: internal/notice is the retired former reload mechanism and names it
+// throughout; its exclusion disappears with the package in the retirement
+// commit.
 var advisoryExcludedDirs = map[string]bool{
 	"notice": true,
 }
@@ -174,7 +176,7 @@ func indexLineComment(line string) int {
 }
 
 // TestPublicSurfaceHasNoObsoleteCommandsOrAdvisory guards AC.11: no non-test
-// source under internal/ carries the running-session restart/reload advisory or
+// source under internal/ carries the running-session restart advisory or
 // removed-command invocations, and the usage text lists only the current command
 // set (no obsolete hook/sync/quota/state commands).
 func TestPublicSurfaceHasNoObsoleteCommandsOrAdvisory(t *testing.T) {

@@ -66,8 +66,8 @@ global:
 	legacySpy := newUpgradeCoordinator(t, legacyDesired, prior)
 	cleanSpy := newUpgradeCoordinator(t, cleanDesired, prior)
 
-	legacyOut := legacySpy.Coordinator.QuotaCheck(context.Background(), "", true)
-	cleanOut := cleanSpy.Coordinator.QuotaCheck(context.Background(), "", true)
+	legacyOut := legacySpy.Coordinator.QuotaCheck(context.Background(), "", true, false)
+	cleanOut := cleanSpy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 	if legacyOut.Error != nil || cleanOut.Error != nil {
 		t.Fatalf("quota check/reconcile errors: legacy=%v clean=%v", legacyOut.Error, cleanOut.Error)
 	}

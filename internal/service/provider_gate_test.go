@@ -862,7 +862,7 @@ func TestProviderGateLandedFailurePreservesClaim(t *testing.T) {
 				f.desired.Providers["gp"] = policy.Mapping{Quota: &policy.QuotaConfig{Adapter: "codex", FreshnessTTL: 30 * time.Minute, BalanceGroup: "default", Weight: 1}}
 				coord.Policy = fixedPolicyLoader{desired: f.desired}
 				coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{"gp": {MappingID: "gp", Status: quota.SourceFresh, CheckedAt: f.clock.t}}}
-				out = coord.QuotaCheck(context.Background(), "", true)
+				out = coord.QuotaCheck(context.Background(), "", true, false)
 			} else {
 				out = coord.Reconcile(context.Background(), false, false, false)
 			}
@@ -892,7 +892,7 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{
 			"gp": {MappingID: "gp", Status: quota.SourceFresh, CheckedAt: f.clock.t},
 		}}
-		out := coord.QuotaCheck(context.Background(), "", true)
+		out := coord.QuotaCheck(context.Background(), "", true, false)
 		if !out.Accepted || out.Error != nil || out.PendingCount() != 0 {
 			t.Fatalf("out=%+v err=%v", out, out.Error)
 		}
@@ -941,7 +941,7 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{
 			"pp": {MappingID: "pp", Status: quota.SourceFresh, CheckedAt: f.clock.t},
 		}}
-		out := coord.QuotaCheck(context.Background(), "", true)
+		out := coord.QuotaCheck(context.Background(), "", true, false)
 		if !out.Accepted || out.PendingCount() != 1 {
 			t.Fatalf("out=%+v want accepted check with a pending gate refusal", out)
 		}
@@ -1244,7 +1244,7 @@ func TestProviderNoticeDebtSurvivesUnrelatedPlanningError(t *testing.T) {
 			if checkReconcile {
 				coord := f.coordinator()
 				coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{}}
-				out = coord.QuotaCheck(context.Background(), "", true)
+				out = coord.QuotaCheck(context.Background(), "", true, false)
 			} else {
 				out = f.coordinator().Reconcile(context.Background(), false, false, false)
 			}

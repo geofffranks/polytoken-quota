@@ -35,7 +35,7 @@ type Mutator interface {
 	Disable(context.Context, string) service.Outcome
 	Enable(context.Context, string) service.Outcome
 	Reset(context.Context) service.Outcome
-	QuotaCheck(context.Context, string, bool) service.Outcome
+	QuotaCheck(context.Context, string, bool, bool) service.Outcome
 }
 
 // SelectRunner runs one model-selection invocation. The production
@@ -419,7 +419,7 @@ func runCheck(ctx context.Context, args []string, deps Dependencies, stdout, std
 		emitMutationError(stdout, stderr, "check: mutator unavailable", jsonOut)
 		return ExitRejected
 	}
-	out := deps.Mutator.QuotaCheck(ctx, provider, reconcile)
+	out := deps.Mutator.QuotaCheck(ctx, provider, reconcile, false)
 	code := MutationExitCode(out)
 	if quiet {
 		return code

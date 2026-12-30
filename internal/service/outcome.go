@@ -5,6 +5,7 @@ package service
 
 import (
 	"github.com/geofffranks/polytoken-quota/internal/reconcile"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
 )
@@ -67,6 +68,12 @@ type Outcome struct {
 	// The CLI maps it to exit code 2 alongside PendingCount. It is set only by
 	// QuotaCheck; other mutators never set it, so their exit codes are unchanged.
 	Problem bool
+	// Reload carries the best-effort session reload summary when a committing
+	// transaction ran the post-commit reload (check --reconcile
+	// --reload-sessions, or a provider-only manual toggle after a real enabled
+	// change). Nil means no reload ran. Reload failures fold into Problem;
+	// Error and Accepted are never changed by a reload.
+	Reload *reload.ReloadSummary
 	// ProviderAttempts carries sanitized quota polling diagnostics for CLI reports.
 	ProviderAttempts []QuotaAttemptDiagnostic
 	// Migration is the provider-only migration preview, set by a provider-only

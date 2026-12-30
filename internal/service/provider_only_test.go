@@ -75,7 +75,7 @@ func TestProviderOnlyCommandCompatibilityMatrix(t *testing.T) {
 		spy.Coordinator.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{
 			"codex": {MappingID: "codex", Status: quota.SourceFresh, CheckedAt: spy.Coordinator.now()},
 		}}
-		out := spy.Coordinator.QuotaCheck(ctx, "", true)
+		out := spy.Coordinator.QuotaCheck(ctx, "", true, false)
 		if !out.Accepted || errors.Is(out.Error, ErrProviderOnlyUnsupported) {
 			t.Fatalf("out=%+v err=%v want accepted poll+gate check", out, out.Error)
 		}
@@ -89,7 +89,7 @@ func TestProviderOnlyCommandCompatibilityMatrix(t *testing.T) {
 		spy.Coordinator.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{
 			"codex": {MappingID: "codex", Status: quota.SourceFresh, CheckedAt: spy.Coordinator.now()},
 		}}
-		out := spy.Coordinator.QuotaCheck(ctx, "", false)
+		out := spy.Coordinator.QuotaCheck(ctx, "", false, false)
 		if !out.Accepted || out.Error != nil {
 			t.Fatalf("out=%+v want accepted poll-only check", out)
 		}

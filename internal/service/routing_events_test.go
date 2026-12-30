@@ -204,7 +204,7 @@ func TestQuotaCheckReconcileRecordsRoutingDecisionBaseline(t *testing.T) {
 	p.results["codex"] = freshSnap("codex", 20)
 	p.results["zai"] = freshSnap("zai", 40)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", true)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 
 	if !out.Accepted {
 		t.Fatalf("outcome: %+v", out)

@@ -89,7 +89,7 @@ func (s *depsSpy) Reset(context.Context) service.Outcome {
 	return service.Outcome{Accepted: true}
 }
 
-func (s *depsSpy) QuotaCheck(_ context.Context, provider string, reconcile bool) service.Outcome {
+func (s *depsSpy) QuotaCheck(_ context.Context, provider string, reconcile, _ bool) service.Outcome {
 	s.Mutations++
 	s.QuotaCheckProvider = provider
 	s.QuotaCheckReconcile = reconcile
@@ -136,7 +136,7 @@ func (s *outcomeSpy) Reconcile(context.Context, bool, bool, bool) service.Outcom
 func (s *outcomeSpy) Disable(context.Context, string) service.Outcome { return s.outcome }
 func (s *outcomeSpy) Enable(context.Context, string) service.Outcome  { return s.outcome }
 func (s *outcomeSpy) Reset(context.Context) service.Outcome           { return s.outcome }
-func (s *outcomeSpy) QuotaCheck(context.Context, string, bool) service.Outcome {
+func (s *outcomeSpy) QuotaCheck(context.Context, string, bool, bool) service.Outcome {
 	return s.outcome
 }
 func (s *outcomeSpy) Status(context.Context, bool) service.MergedStatusReport { return s.statusReport }

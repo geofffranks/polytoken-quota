@@ -239,7 +239,7 @@ func TestMistralGateAppliesSnapshotChangesFromFollowingCycle(t *testing.T) {
 
 	// Cycle 1: the poll observes exhaustion and persists it, but the gate
 	// evaluated the pre-poll (healthy) state, so gp is NOT disabled here.
-	out1 := c.QuotaCheck(context.Background(), "", true)
+	out1 := c.QuotaCheck(context.Background(), "", true, false)
 	if out1.Error != nil {
 		t.Fatalf("cycle 1: %v", out1.Error)
 	}
@@ -255,7 +255,7 @@ func TestMistralGateAppliesSnapshotChangesFromFollowingCycle(t *testing.T) {
 	}
 
 	// Cycle 2: the persisted exhausted snapshot now gates the disable.
-	out2 := c.QuotaCheck(context.Background(), "", true)
+	out2 := c.QuotaCheck(context.Background(), "", true, false)
 	if out2.Error != nil {
 		t.Fatalf("cycle 2: %v", out2.Error)
 	}

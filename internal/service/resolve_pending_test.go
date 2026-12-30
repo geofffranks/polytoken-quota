@@ -80,7 +80,7 @@ func TestQuotaCheckReconcileSuccessRetiresStaleSyntheticPendings(t *testing.T) {
 	p.results["zai"] = freshSnap("zai", 40)
 	spy.recovered = seededState()
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", true)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 
 	if !out.Accepted {
 		t.Fatalf("out=%+v", out)
@@ -97,7 +97,7 @@ func TestQuotaCheckResolutionFailureReplacesStaleSyntheticPendings(t *testing.T)
 	spy.resolveErr = errors.New("target: definition lappie:facets/app-engineering.md: stat failed")
 	spy.recovered = seededState()
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", true)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 
 	if !out.Accepted {
 		t.Fatalf("out=%+v", out)

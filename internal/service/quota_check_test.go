@@ -113,7 +113,7 @@ func TestQuotaCheckPollOnlyUpdatesBothProviders(t *testing.T) {
 	p.results["codex"] = freshSnap("codex", 20)
 	p.results["zai"] = freshSnap("zai", 40)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	if !out.Accepted || out.Revision != 2 || out.Problem {
 		t.Fatalf("outcome: %+v", out)
@@ -142,7 +142,7 @@ func TestQuotaCheckFailureRecordsEvent(t *testing.T) {
 	spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 	p := pollerOf(spy)
 	p.results["codex"] = failedSnap("codex", "Bearer SECRET account=alice")
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 	if !out.Accepted || !out.Problem {
 		t.Fatalf("out=%+v", out)
 	}
@@ -182,7 +182,7 @@ func TestQuotaCheckIndependentFailurePreservesLastGood(t *testing.T) {
 	p.results["codex"] = failedSnap("codex", "codex: server error (HTTP 500)")
 	p.results["zai"] = freshSnap("zai", 30)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	if !out.Accepted || !out.Problem {
 		t.Fatalf("outcome should be accepted+problem: %+v", out)
@@ -216,7 +216,7 @@ func TestQuotaCheckReconcileOrdering(t *testing.T) {
 	p.results["codex"] = freshSnap("codex", 20)
 	p.results["zai"] = freshSnap("zai", 30)
 
-	spy.Coordinator.QuotaCheck(context.Background(), "", true)
+	spy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 
 	// Verify the relative ordering of key milestones.
 	trace := spy.Trace
@@ -272,7 +272,7 @@ func TestQuotaCheckExitCodes(t *testing.T) {
 		spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 		p := pollerOf(spy)
 		p.results["codex"] = freshSnap("codex", 20)
-		out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+		out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 		if MutationExitCodeOf(out) != 0 {
 			t.Fatalf("exit=%d want 0", MutationExitCodeOf(out))
 		}
@@ -282,7 +282,7 @@ func TestQuotaCheckExitCodes(t *testing.T) {
 		spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 		p := pollerOf(spy)
 		p.results["codex"] = failedSnap("codex", "boom")
-		out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+		out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 		if MutationExitCodeOf(out) != 2 {
 			t.Fatalf("exit=%d want 2", MutationExitCodeOf(out))
 		}
@@ -292,7 +292,7 @@ func TestQuotaCheckExitCodes(t *testing.T) {
 		spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 		p := pollerOf(spy)
 		p.pollErr = errors.New("catastrophic poll failure")
-		out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+		out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 		if MutationExitCodeOf(out) != 1 {
 			t.Fatalf("exit=%d want 1", MutationExitCodeOf(out))
 		}
@@ -311,7 +311,7 @@ func TestQuotaCheckProviderFilter(t *testing.T) {
 	p.results["codex"] = freshSnap("codex", 20)
 	p.results["zai"] = freshSnap("zai", 30)
 
-	spy.Coordinator.QuotaCheck(context.Background(), "zai", false)
+	spy.Coordinator.QuotaCheck(context.Background(), "zai", false, false)
 
 	if p.gotProv != "zai" {
 		t.Fatalf("poller got provider=%q want zai", p.gotProv)
@@ -336,7 +336,7 @@ func TestQuotaCheckUnsupportedAdapter(t *testing.T) {
 	p.results["codex"] = failedSnap("codex", "provider codex has no recorded contract evidence; record evidence before enabling")
 	p.results["zai"] = freshSnap("zai", 30)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	if !out.Accepted || !out.Problem {
 		t.Fatalf("outcome should be accepted+problem: %+v", out)
@@ -355,7 +355,7 @@ func TestQuotaCheckUnsupportedAdapter(t *testing.T) {
 func TestQuotaCheckNoMutationOnError(t *testing.T) {
 	spy := newQuotaCheckSpy()
 	spy.Coordinator.Policy = failingPolicyLoader{}
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 	if out.Accepted || spy.StateSaves != 0 {
 		t.Fatalf("rejected invocation should not mutate: out=%+v saves=%d", out, spy.StateSaves)
 	}
@@ -367,7 +367,7 @@ func TestQuotaCheckNilPollerRejected(t *testing.T) {
 	spy := newCoordinatorSpy()
 	spy.Coordinator.Policy = quotaCheckPolicyLoader{}
 	spy.Coordinator.QuotaPoller = nil
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 	if out.Accepted || out.Error == nil || spy.StateSaves != 0 {
 		t.Fatalf("nil poller should be rejected: out=%+v", out)
 	}
@@ -393,7 +393,7 @@ func TestQuotaCheckCrashMatrixAfterPoll(t *testing.T) {
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 25)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	// Poll succeeded, but persistence failed, so the transaction is rejected.
 	if out.Accepted || !out.DurabilityFailure || out.Error == nil {
@@ -464,7 +464,7 @@ func TestQuotaCheckReconcileCrashAtSaveBoundaryRealStore(t *testing.T) {
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 25)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", true)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", true, false)
 
 	// The poll and publish ran, but the final state Save faulted, so the transaction is rejected.
 	if out.Accepted || out.Error == nil {
@@ -498,7 +498,7 @@ func TestQuotaCheckReconcileCrashAtSaveBoundaryRealStore(t *testing.T) {
 	rp := pollerOf(recoverSpy)
 	rp.results["codex"] = freshSnap("codex", 25)
 
-	recovered := recoverSpy.Coordinator.QuotaCheck(context.Background(), "", false)
+	recovered := recoverSpy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	if !recovered.Accepted || recovered.Error != nil || recovered.Revision != 2 {
 		t.Fatalf("recovery run failed: %+v", recovered)
@@ -535,7 +535,7 @@ func TestQuotaCheckPollOnlyCrashAtSaveBoundaryRealStore(t *testing.T) {
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 25)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 
 	if out.Accepted || !out.DurabilityFailure || out.Error == nil {
 		t.Fatalf("expected rejected durability outcome with save fault error: %+v", out)
@@ -557,7 +557,7 @@ func TestQuotaCheckPollOnlyCrashAtSaveBoundaryRealStore(t *testing.T) {
 	rp := pollerOf(recoverSpy)
 	rp.results["codex"] = freshSnap("codex", 25)
 
-	recovered := recoverSpy.Coordinator.QuotaCheck(context.Background(), "", false)
+	recovered := recoverSpy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 	if !recovered.Accepted || recovered.Error != nil || recovered.Revision != 2 {
 		t.Fatalf("recovery run failed: %+v", recovered)
 	}
@@ -593,7 +593,7 @@ func TestQuotaCheckCrashAfterPollBeforeSaveRecoversPrePollState(t *testing.T) {
 	p := pollerOf(spy)
 	p.results["codex"] = freshSnap("codex", 25)
 
-	out := spy.Coordinator.QuotaCheck(context.Background(), "", false)
+	out := spy.Coordinator.QuotaCheck(context.Background(), "", false, false)
 	if out.Accepted || out.Error == nil {
 		t.Fatalf("expected rejected outcome with save fault: %+v", out)
 	}
