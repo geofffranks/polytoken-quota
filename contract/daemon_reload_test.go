@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 )
 
 // daemonSpawn is one throwaway daemon lifecycle.
@@ -57,6 +60,18 @@ func requireDaemonCapabilities(t *testing.T, bin string) {
 	}
 	if !strings.Contains(string(openapi), `"/health"`) || !strings.Contains(string(openapi), `"/reload"`) {
 		t.Fatalf("capability check: %s openapi lacks /health or /reload routes", bin)
+	}
+	// The reload executor discovers sessions through the same binary; the
+	// fixture-registry isolation depends on the sessions surface.
+	cmd = exec.Command(bin, "sessions", "--help")
+	cmd.Dir = work
+	cmd.Env = isolateEnv(t, work)
+	sessionsHelp, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("capability check: %s sessions --help: %v\n%s", bin, err, sessionsHelp)
+	}
+	if !strings.Contains(string(sessionsHelp), "--sessions-dir") || !strings.Contains(string(sessionsHelp), "--format") {
+		t.Fatalf("capability check: %s sessions lacks --sessions-dir or --format; the reload contract needs an isolated registry and JSON discovery", bin)
 	}
 }
 
@@ -199,4 +214,177 @@ func TestDaemonSpawnFailureFailsFast(t *testing.T) {
 	if err == nil {
 		t.Fatalf("spawn against a broken config must fail, got success:\n%s", out)
 	}
+}
+
+// TestReloadExecutorReloadsRealDaemon proves the production reload executor
+// against a real throwaway daemon: discovery through the isolated fixture
+// registry finds exactly the fixture session, the injected prepare-flex-config
+// stand-in runs exactly once, and the executor performs exactly one
+// authenticated POST /reload that the daemon accepts (200, sync or queued).
+// The daemon is terminated on every exit path by spawnDaemon's cleanup; the
+// host registry and host flex tooling are never touched.
+func TestReloadExecutorReloadsRealDaemon(t *testing.T) {
+	bin := polytokenBin(t)
+	if bin == "" {
+		t.Skip("POLYTOKEN_CONTRACT_BIN / POLYTOKEN_BIN not set; opt-in suite")
+	}
+	requireDaemonCapabilities(t, bin)
+
+	work := t.TempDir()
+	sp := spawnDaemon(t, work)
+	if code := sp.health(t); code != http.StatusOK {
+		t.Fatalf("daemon unhealthy after spawn: /health = %d", code)
+	}
+
+	// Inject a controlled prepare-flex-config stand-in: LookPath resolves the
+	// tool to a recording script, never to host PATH tooling.
+	flexLog := filepath.Join(work, "flex.log")
+	flexBin := filepath.Join(work, "prepare-flex-config")
+	script := "#!/usr/bin/env bash\nprintf ran >> " + flexLog + "\n"
+	if err := os.WriteFile(flexBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := reload.Executor{
+		Binary:      bin,
+		SessionsDir: sp.sessions,
+		LookPath: func(name string) (string, error) {
+			if name == "prepare-flex-config" {
+				return flexBin, nil
+			}
+			return "", exec.ErrNotFound
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	summary := executor.ReloadAfterEnabledChange(ctx)
+
+	if summary.FlexPrep != reload.FlexRan || summary.FlexReason != "" {
+		t.Fatalf("flex prep = %s/%q, want ran", summary.FlexPrep, summary.FlexReason)
+	}
+	if data, err := os.ReadFile(flexLog); err != nil || string(data) != "ran" {
+		t.Fatalf("flex stand-in log = %q (err %v), want exactly one run", data, err)
+	}
+	if summary.Discovery != reload.DiscoveryOK {
+		t.Fatalf("discovery = %s/%q, want ok", summary.Discovery, summary.DiscoveryReason)
+	}
+	if summary.Discovered != 1 || len(summary.Sessions) != 1 {
+		t.Fatalf("discovered = %d, sessions = %+v, want exactly the fixture session", summary.Discovered, summary.Sessions)
+	}
+	if summary.Sessions[0].SessionID != sp.sessionID {
+		t.Fatalf("discovered session = %q, want the fixture session %q", summary.Sessions[0].SessionID, sp.sessionID)
+	}
+	if summary.Sessions[0].Status != reload.SessionAccepted && summary.Sessions[0].Status != reload.SessionQueued {
+		t.Fatalf("reload result = %+v, want accepted or queued", summary.Sessions[0])
+	}
+	if summary.HasFailures() {
+		t.Fatalf("summary carries failures: %+v", summary)
+	}
+	if code := sp.health(t); code != http.StatusOK {
+		t.Fatalf("daemon unhealthy after reload: /health = %d", code)
+	}
+}
+
+// TestReloadExecutorQueuedAndConflictWithControlledResponders proves the
+// queued-accepted and conflict-surfaced legs against controlled responders:
+// a 200 with queued:true counts as accepted, a 409 turn_in_flight is surfaced
+// with its fixed reason code without skipping the other session, and a flex
+// failure is surfaced without skipping reload. Discovery is a controlled
+// stand-in binary, so the fixture registry and both responders are synthetic;
+// the host registry and host flex tooling are never touched.
+func TestReloadExecutorQueuedAndConflictWithControlledResponders(t *testing.T) {
+	bin := polytokenBin(t)
+	if bin == "" {
+		t.Skip("POLYTOKEN_CONTRACT_BIN / POLYTOKEN_BIN not set; opt-in suite")
+	}
+
+	work := t.TempDir()
+	queuedHits, conflictHits := 0, 0
+	var queuedAuth, conflictAuth string
+	queued := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queuedHits++
+		queuedAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"queued":true}`))
+	}))
+	defer queued.Close()
+	conflict := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conflictHits++
+		conflictAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"reason":"turn_in_flight"}`))
+	}))
+	defer conflict.Close()
+
+	writeCred := func(name, token string) string {
+		path := filepath.Join(work, name+".json")
+		if err := os.WriteFile(path, []byte(`{"token":`+fmt.Sprintf("%q", token)+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	queuedCred := writeCred("queued", "tok-queued")
+	conflictCred := writeCred("conflict", "tok-conflict")
+
+	// Controlled discovery stand-in: emits the canned fixture registry.
+	discovery := filepath.Join(work, "polytoken-fake")
+	doc := fmt.Sprintf(`[{"session_id":"sess-queued","port":%d,"credential_file_path":%q},{"session_id":"sess-conflict","port":%d,"credential_file_path":%q}]`,
+		serverPort(t, queued), queuedCred, serverPort(t, conflict), conflictCred)
+	if err := os.WriteFile(discovery, []byte("#!/usr/bin/env bash\ncat <<'JSON'\n"+doc+"\nJSON\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Controlled flex stand-in: always fails; reload must still proceed.
+	flexBin := filepath.Join(work, "prepare-flex-config")
+	if err := os.WriteFile(flexBin, []byte("#!/usr/bin/env bash\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := reload.Executor{
+		Binary: discovery,
+		LookPath: func(name string) (string, error) {
+			if name == "prepare-flex-config" {
+				return flexBin, nil
+			}
+			return "", exec.ErrNotFound
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	summary := executor.ReloadAfterEnabledChange(ctx)
+
+	if summary.FlexPrep != reload.FlexFailed || summary.FlexReason != reload.ReasonFlexPrepFailed {
+		t.Fatalf("flex prep = %s/%q, want failed/%s", summary.FlexPrep, summary.FlexReason, reload.ReasonFlexPrepFailed)
+	}
+	if summary.Discovery != reload.DiscoveryOK || summary.Discovered != 2 {
+		t.Fatalf("discovery = %s/%q discovered=%d, want ok/2", summary.Discovery, summary.DiscoveryReason, summary.Discovered)
+	}
+	if len(summary.Sessions) != 2 {
+		t.Fatalf("sessions = %+v, want two results", summary.Sessions)
+	}
+	if summary.Sessions[0].SessionID != "sess-queued" || summary.Sessions[0].Status != reload.SessionQueued {
+		t.Fatalf("queued session = %+v, want queued (accepted)", summary.Sessions[0])
+	}
+	if summary.Sessions[1].SessionID != "sess-conflict" || summary.Sessions[1].Status != reload.SessionFailed || summary.Sessions[1].Reason != reload.ReasonHTTP409TurnInFlight {
+		t.Fatalf("conflict session = %+v, want failed/http_409_turn_in_flight", summary.Sessions[1])
+	}
+	if !summary.HasFailures() {
+		t.Fatal("the surfaced conflict must make the summary a failure")
+	}
+	if queuedHits != 1 || conflictHits != 1 {
+		t.Fatalf("responder hits queued=%d conflict=%d, want 1/1", queuedHits, conflictHits)
+	}
+	if queuedAuth != "Bearer tok-queued" || conflictAuth != "Bearer tok-conflict" {
+		t.Fatalf("bearer headers = %q/%q, want each session's own credential", queuedAuth, conflictAuth)
+	}
+}
+
+// serverPort parses the port out of an httptest server URL.
+func serverPort(t *testing.T, server *httptest.Server) int {
+	t.Helper()
+	var port int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(server.URL, "http://127.0.0.1:"), "%d", &port); err != nil {
+		t.Fatalf("parse test server port: %v", err)
+	}
+	return port
 }
