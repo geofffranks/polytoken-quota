@@ -694,7 +694,9 @@ via the documented loopback API with that session's own credential:
   when there is no provider wait, the hook makes one `/sync` and `/sync/summary`
   observation of the same daemon. Both must use version 1 and match on epoch and
   cursor; the summary must explicitly report no busy turn or attention, and the
-  snapshot must contain a null turn, an empty input queue and no pending questions.
+  snapshot must report no turn in flight (deployed daemons omit the turn field
+  when idle, so an absent or null turn is accepted), an empty input queue and no
+  pending questions.
   Required idle fields must be present and correctly typed. Active, unresolved,
   malformed, oversized, unavailable or mismatched state defers reload without
   changing the consumed marker. A later post-model-turn event can retry; there is

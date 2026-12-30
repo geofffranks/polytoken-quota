@@ -53,9 +53,11 @@ func authorityGET(ctx context.Context, client *http.Client, port int, token, pat
 }
 
 func authorityReason(snapshotBody, summaryBody []byte) string {
-	// RawMessage and pointers preserve required-field presence and nullability.
-	// These are the idle-relevant fields of SessionSyncSnapshotV1 and
-	// SyncSummaryV1; unrelated projections are deliberately discarded.
+	// RawMessage and pointers preserve required-field presence and nullability
+	// for the idle-relevant fields of SessionSyncSnapshotV1 and SyncSummaryV1,
+	// except turn: deployed daemons (0.10.6) omit it entirely when idle, so an
+	// absent turn is accepted as no turn in flight, identical to an explicit
+	// null. Unrelated projections are deliberately discarded.
 	var snapshot struct {
 		Version        *int            `json:"version"`
 		Epoch          string          `json:"daemon_epoch"`
@@ -84,7 +86,7 @@ func authorityReason(snapshotBody, summaryBody []byte) string {
 	}
 	if snapshot.Epoch == "" || summary.Epoch == "" || snapshot.Cursor == "" || summary.Cursor == "" ||
 		summary.Busy == nil || summary.Attention == nil || summary.HistoryCheckpoint == "" || summary.HistoryTotalItems == nil ||
-		len(snapshot.Turn) == 0 || snapshot.Queue == nil || snapshot.Queue.Revision == "" {
+		snapshot.Queue == nil || snapshot.Queue.Revision == "" {
 		return "authority_incomplete"
 	}
 	var questions, items []json.RawMessage
@@ -97,7 +99,7 @@ func authorityReason(snapshotBody, summaryBody []byte) string {
 	if *summary.Busy {
 		return "authority_busy"
 	}
-	if !bytes.Equal(bytes.TrimSpace(snapshot.Turn), []byte("null")) {
+	if turn := bytes.TrimSpace(snapshot.Turn); len(turn) > 0 && !bytes.Equal(turn, []byte("null")) {
 		return "authority_turn_present"
 	}
 	if *summary.Attention || len(questions) != 0 {

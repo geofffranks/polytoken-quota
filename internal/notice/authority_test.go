@@ -32,7 +32,7 @@ func TestHookAuthorityAdmission(t *testing.T) {
 		{"legacy idle", `{"turn_in_flight":false}`, idleSync, idleSummary, "idle", 200, 2, true},
 		{"busy", `{}`, idleSync, strings.Replace(idleSummary, `"busy":false`, `"busy":true`, 1), "authority_busy", 200, 3, false},
 		{"turn present", `{}`, strings.Replace(idleSync, `"turn":null`, `"turn":{}`, 1), idleSummary, "authority_turn_present", 200, 3, false},
-		{"turn missing", `{}`, strings.Replace(idleSync, `"turn":null,`, "", 1), idleSummary, "authority_incomplete", 200, 3, false},
+		{"turn missing (daemon 0.10.6 omits it when idle)", `{}`, strings.Replace(idleSync, `"turn":null,`, "", 1), idleSummary, "idle_authority", 200, 4, true},
 		{"queue pending", `{}`, strings.Replace(idleSync, `"items":[]`, `"items":[{"content":"secret-body"}]`, 1), idleSummary, "authority_queue_pending", 200, 3, false},
 		{"queue missing", `{}`, strings.Replace(idleSync, `"queue":{"revision":"3","items":[]},`, "", 1), idleSummary, "authority_incomplete", 200, 3, false},
 		{"queue null", `{}`, strings.Replace(idleSync, `"items":[]`, `"items":null`, 1), idleSummary, "authority_incomplete", 200, 3, false},

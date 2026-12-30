@@ -41,14 +41,21 @@ type daemonSpawn struct {
 // a capability error rather than a mysterious spawn failure.
 func requireDaemonCapabilities(t *testing.T, bin string) {
 	t.Helper()
-	help, err := exec.Command(bin, "new", "--help").CombinedOutput()
+	work := t.TempDir()
+	cmd := exec.Command(bin, "new", "--help")
+	cmd.Dir = work
+	cmd.Env = isolateEnv(t, work)
+	help, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("capability check: %s new --help: %v\n%s", bin, err, help)
 	}
 	if !strings.Contains(string(help), "--no-attach") {
 		t.Fatalf("capability check: %s new lacks --no-attach; the supported Polytoken version must provide headless session spawn", bin)
 	}
-	openapi, err := exec.Command(bin, "openapi", "--format", "json").CombinedOutput()
+	cmd = exec.Command(bin, "openapi", "--format", "json")
+	cmd.Dir = work
+	cmd.Env = isolateEnv(t, work)
+	openapi, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("capability check: %s openapi: %v\n%s", bin, err, openapi)
 	}
@@ -198,6 +205,21 @@ func TestDaemonSpawnFailureFailsFast(t *testing.T) {
 	}
 }
 
+func assertNoticeBaseline(t *testing.T, path string, revision uint64) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("baseline marker missing: %v", err)
+	}
+	var state struct {
+		BaselineRevision *uint64 `json:"baseline_revision"`
+		ConsumedRevision uint64  `json:"consumed_revision"`
+	}
+	if err := json.Unmarshal(b, &state); err != nil || state.BaselineRevision == nil || *state.BaselineRevision != revision || state.ConsumedRevision != 0 {
+		t.Fatalf("baseline marker = %s, want baseline_revision %d and consumed_revision 0", b, revision)
+	}
+}
+
 // TestNoticeHookReloadsRealDaemon: with a notice revision newer than the
 // session's consumed marker, notice-hook performs exactly one authenticated
 // POST /reload on its own daemon, the consumed marker advances (200-only
@@ -218,7 +240,7 @@ func TestNoticeHookReloadsRealDaemon(t *testing.T) {
 	noticePath := filepath.Join(work, "notice.json")
 	noticeDoc := map[string]any{
 		"schema":        1,
-		"revision":      5,
+		"revision":      4,
 		"provider_only": true,
 		"providers":     []any{map[string]any{"id": "synthetic", "enabled": false}},
 	}
@@ -234,16 +256,33 @@ func TestNoticeHookReloadsRealDaemon(t *testing.T) {
 		"POLYTOKEN_HOOK_EVENT": "post_model_turn",
 		"POLYTOKEN_SESSION_ID": sp.sessionID,
 	}
-	if code := notice.RunHook(notice.HookDeps{
+	if err := os.MkdirAll(filepath.Join(sp.sessions, sp.sessionID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deps := notice.HookDeps{
 		NoticePath:  noticePath,
 		SessionsDir: sp.sessions,
 		Stdout:      io.Discard,
 		Environ:     func(k string) string { return env[k] },
-	}); code != 0 {
-		t.Fatalf("notice-hook exit = %d, want 0", code)
+	}
+	if code := notice.RunHook(deps); code != 0 {
+		t.Fatalf("baseline notice-hook exit = %d, want 0", code)
 	}
 
 	markerPath := filepath.Join(sp.sessions, sp.sessionID, "polytoken-quota", "state.json")
+	assertNoticeBaseline(t, markerPath, 4)
+	noticeDoc["revision"] = 5
+	nb, err = json.Marshal(noticeDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noticePath, nb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := notice.RunHook(deps); code != 0 {
+		t.Fatalf("notice-hook exit = %d, want 0", code)
+	}
+
 	mb, err := os.ReadFile(markerPath)
 	if err != nil {
 		t.Fatalf("consumed marker missing (reload did not return 200): %v", err)
@@ -252,7 +291,8 @@ func TestNoticeHookReloadsRealDaemon(t *testing.T) {
 		ConsumedRevision uint64 `json:"consumed_revision"`
 	}
 	if err := json.Unmarshal(mb, &marker); err != nil || marker.ConsumedRevision != 5 {
-		t.Fatalf("consumed marker = %s, want consumed_revision 5", mb)
+		diagnostics, _ := os.ReadFile(filepath.Join(filepath.Dir(markerPath), "diagnostics.jsonl"))
+		t.Fatalf("consumed marker = %s, want consumed_revision 5; diagnostics: %s", mb, diagnostics)
 	}
 
 	// The daemon remains healthy after the reload.
