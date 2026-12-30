@@ -235,6 +235,9 @@ type ReconcileRecord struct {
 type EventCategory string
 
 const (
+	// EventHook and EventNotice are retired categories: the notice-hook
+	// machinery no longer writes them, but state files from earlier versions
+	// may carry them, so they remain valid to load.
 	EventHook          EventCategory = "hook"
 	EventManual        EventCategory = "manual"
 	EventQuotaFailure  EventCategory = "quota-failure"

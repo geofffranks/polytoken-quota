@@ -57,10 +57,6 @@ type Coordinator struct {
 	// tracer is the observability seam that records each transaction step. It
 	// is nil in production; tests inject a recording tracer.
 	tracer Tracer
-	// pendingChange is the post-commit on_change work stashed by
-	// notifyTargets during a committed, proven-change transaction. transact
-	// releases the advisory lock and then executes it.
-	pendingChange *pendingChange
 }
 
 // transactionKind identifies which public mutator invoked transact.
@@ -242,13 +238,12 @@ func (c *Coordinator) transact(ctx context.Context, kind transactionKind, in tra
 	c.step("unlock")
 	_ = unlock()
 	out = c.maybeReloadSessions(ctx, kind, in, out)
-	c.runPendingOnChange(ctx)
 	return out
 }
 
 // dispatchTransact runs the kind-specific handler under the already-held
-// advisory lock and returns its outcome. Post-commit work (on_change) is the
-// caller's responsibility, outside the lock.
+// advisory lock and returns its outcome. Post-commit work (the session
+// reload trigger) is the caller's responsibility, outside the lock.
 func (c *Coordinator) dispatchTransact(ctx context.Context, recovered state.State, in transactionInput, kind transactionKind, initExisting bool) Outcome {
 	switch kind {
 	case txInit:
@@ -290,9 +285,9 @@ func (c *Coordinator) transactInit(ctx context.Context, recovered state.State, i
 	if in.ProviderOnly {
 		if in.ExistingPolicy != nil {
 			// The operational section is operator-authored durable config
-			// (timeouts, notice path, on_change actions, backup retention);
-			// the migration carries it into the replacement so adopting
-			// provider-only mode never silently resets operator intent.
+			// (timeouts and backup retention); the migration carries it into
+			// the replacement so adopting provider-only mode never silently
+			// resets operator intent.
 			desired.Operational = in.ExistingPolicy.Operational
 		}
 	} else if in.ExistingPolicy != nil {
@@ -303,11 +298,12 @@ func (c *Coordinator) transactInit(ctx context.Context, recovered state.State, i
 		// documented defaults.
 		desired.Selection = in.ExistingPolicy.Selection
 	}
-	var initTargets []RegisteredTarget
 	if !in.ProviderOnly {
+		// The legacy path resolves its targets before publication so a
+		// resolution failure rejects init outright; reconcileAll resolves them
+		// again for the per-target pipeline.
 		c.step("load-sources")
-		initTargets, err = c.Targets.ResolveTargets(desired)
-		if err != nil {
+		if _, err := c.Targets.ResolveTargets(desired); err != nil {
 			return Outcome{Accepted: false, Error: err}
 		}
 	}
@@ -349,13 +345,6 @@ func (c *Coordinator) transactInit(ctx context.Context, recovered state.State, i
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: errors.Join(published.Warning, err)}
-	}
-	if !in.ProviderOnly {
-		// Provider-only init never edits managed files, so there is no proven
-		// change to notify on; the legacy path notifies its proven changes.
-		if c.notifyTargets(desired, &next, initTargets, outcomes) {
-			_ = c.State.Save(next) // best-effort persist of a notice-failure event
-		}
 	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: outcomes, Error: published.Warning, Migration: migration}
 }
@@ -442,9 +431,6 @@ func (c *Coordinator) transactReconcile(ctx context.Context, recovered state.Sta
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
-	}
-	if c.notifyTargets(desired, &next, targets, outcomes) {
-		_ = c.State.Save(next) // best-effort persist of a notice-failure event
 	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: outcomes}
 }
@@ -536,9 +522,6 @@ func (c *Coordinator) transactManual(ctx context.Context, recovered state.State,
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
 	}
-	if c.notifyTargets(desired, &next, targets, outcomes) {
-		_ = c.State.Save(next) // best-effort persist of a notice-failure event
-	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: outcomes}
 }
 
@@ -596,9 +579,6 @@ func (c *Coordinator) transactSetClear(ctx context.Context, recovered state.Stat
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
-	}
-	if c.notifyTargets(desired, &next, targets, outcomes) {
-		_ = c.State.Save(next) // best-effort persist of a notice-failure event
 	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: outcomes}
 }

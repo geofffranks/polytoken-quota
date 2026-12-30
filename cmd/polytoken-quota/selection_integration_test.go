@@ -227,7 +227,6 @@ func (e *selectionTestEnv) deps() cli.Dependencies {
 		Diagnoser:       e.coord,
 		SnapshotBuilder: e.coord,
 		HistoryQuerier:  service.NewHistoryReader(service.StoreState{Store: state.Store{Path: e.statePath}}, nil),
-		Policy:          e.coord.Policy,
 		Select:          e.selectRunner(),
 	}
 }

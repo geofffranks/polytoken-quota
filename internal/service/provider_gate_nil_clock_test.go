@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 
@@ -66,9 +65,6 @@ func TestProviderGateReconcileWithoutClock(t *testing.T) {
 		if f.journalExists() {
 			t.Fatal("journal left behind after a committed publish")
 		}
-		if _, err := os.Stat(f.desired.Operational.NoticePath); err != nil {
-			t.Fatalf("provider notice not published after accepted reconcile: %v", err)
-		}
 	})
 
 	t.Run("dry-run edits nothing, publishes nothing, and does not save state", func(t *testing.T) {
@@ -92,9 +88,6 @@ func TestProviderGateReconcileWithoutClock(t *testing.T) {
 		}
 		if f.journalExists() {
 			t.Fatal("dry-run wrote a journal")
-		}
-		if _, noticeErr := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(noticeErr) {
-			t.Fatalf("dry-run published a provider notice (stat err=%v)", noticeErr)
 		}
 		st := f.loadState()
 		if st.Revision != 9 || len(st.EventHistory.Events) != 0 {

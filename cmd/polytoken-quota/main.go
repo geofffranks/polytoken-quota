@@ -366,7 +366,6 @@ func main() {
 		Diagnoser:       coord,
 		SnapshotBuilder: coord,
 		HistoryQuerier:  historyReader,
-		Policy:          coord.Policy,
 		Previewer:       coord,
 		Select:          selectRunner,
 		SelectEval:      evalRunner,

@@ -2,17 +2,15 @@ package contract
 
 // Real-daemon reload contract: spawn a throwaway Polytoken daemon via
 // `polytoken new --no-attach` against the synthetic global fixture under an
-// isolated HOME, then prove the in-session notice-hook converges it through
-// the documented loopback API (POST /reload, Bearer credential from the
-// session's own startup/credential artifacts). The daemon never touches live
-// configuration: the fixture root is the sole config source, and the daemon
-// is terminated on every exit path.
+// isolated HOME. The daemon never touches live configuration: the fixture
+// root is the sole config source, and the daemon is terminated on every exit
+// path. The post-commit session reload executor contract is proven against
+// this harness (see the reload contract tests).
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,8 +20,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/geofffranks/polytoken-quota/internal/notice"
 )
 
 // daemonSpawn is one throwaway daemon lifecycle.
@@ -202,111 +198,5 @@ func TestDaemonSpawnFailureFailsFast(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("spawn against a broken config must fail, got success:\n%s", out)
-	}
-}
-
-func assertNoticeBaseline(t *testing.T, path string, revision uint64) {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("baseline marker missing: %v", err)
-	}
-	var state struct {
-		BaselineRevision *uint64 `json:"baseline_revision"`
-		ConsumedRevision uint64  `json:"consumed_revision"`
-	}
-	if err := json.Unmarshal(b, &state); err != nil || state.BaselineRevision == nil || *state.BaselineRevision != revision || state.ConsumedRevision != 0 {
-		t.Fatalf("baseline marker = %s, want baseline_revision %d and consumed_revision 0", b, revision)
-	}
-}
-
-// TestNoticeHookReloadsRealDaemon: with a notice revision newer than the
-// session's consumed marker, notice-hook performs exactly one authenticated
-// POST /reload on its own daemon, the consumed marker advances (200-only
-// semantics), and the daemon stays healthy.
-func TestNoticeHookReloadsRealDaemon(t *testing.T) {
-	bin := polytokenBin(t)
-	if bin == "" {
-		t.Skip("POLYTOKEN_CONTRACT_BIN / POLYTOKEN_BIN not set; opt-in suite")
-	}
-	requireDaemonCapabilities(t, bin)
-
-	work := t.TempDir()
-	sp := spawnDaemon(t, work)
-	if code := sp.health(t); code != http.StatusOK {
-		t.Fatalf("daemon unhealthy after spawn: /health = %d", code)
-	}
-
-	noticePath := filepath.Join(work, "notice.json")
-	noticeDoc := map[string]any{
-		"schema":        1,
-		"revision":      4,
-		"provider_only": true,
-		"providers":     []any{map[string]any{"id": "synthetic", "enabled": false}},
-	}
-	nb, err := json.Marshal(noticeDoc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(noticePath, nb, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	env := map[string]string{
-		"POLYTOKEN_HOOK_EVENT": "post_model_turn",
-		"POLYTOKEN_SESSION_ID": sp.sessionID,
-	}
-	if err := os.MkdirAll(filepath.Join(sp.sessions, sp.sessionID), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	deps := notice.HookDeps{
-		NoticePath:  noticePath,
-		SessionsDir: sp.sessions,
-		Stdout:      io.Discard,
-		Environ:     func(k string) string { return env[k] },
-	}
-	if code := notice.RunHook(deps); code != 0 {
-		t.Fatalf("baseline notice-hook exit = %d, want 0", code)
-	}
-
-	markerPath := filepath.Join(sp.sessions, sp.sessionID, "polytoken-quota", "state.json")
-	assertNoticeBaseline(t, markerPath, 4)
-	noticeDoc["revision"] = 5
-	nb, err = json.Marshal(noticeDoc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(noticePath, nb, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if code := notice.RunHook(deps); code != 0 {
-		t.Fatalf("notice-hook exit = %d, want 0", code)
-	}
-
-	mb, err := os.ReadFile(markerPath)
-	if err != nil {
-		t.Fatalf("consumed marker missing (reload did not return 200): %v", err)
-	}
-	var marker struct {
-		ConsumedRevision uint64 `json:"consumed_revision"`
-	}
-	if err := json.Unmarshal(mb, &marker); err != nil || marker.ConsumedRevision != 5 {
-		diagnostics, _ := os.ReadFile(filepath.Join(filepath.Dir(markerPath), "diagnostics.jsonl"))
-		t.Fatalf("consumed marker = %s, want consumed_revision 5; diagnostics: %s", mb, diagnostics)
-	}
-
-	// The daemon remains healthy after the reload.
-	if code := sp.health(t); code != http.StatusOK {
-		t.Fatalf("daemon unhealthy after reload: /health = %d", code)
-	}
-
-	// Re-firing for the same revision performs no further work (the hook is a
-	// no-op; daemon still healthy).
-	if code := notice.RunHook(notice.HookDeps{
-		NoticePath:  noticePath,
-		SessionsDir: sp.sessions,
-		Environ:     func(k string) string { return env[k] },
-	}); code != 0 {
-		t.Fatalf("second notice-hook exit = %d", code)
 	}
 }

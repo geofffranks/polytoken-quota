@@ -13,7 +13,6 @@ import (
 
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
-	"github.com/geofffranks/polytoken-quota/internal/reconcile"
 	"github.com/geofffranks/polytoken-quota/internal/routing"
 	"github.com/geofffranks/polytoken-quota/internal/state"
 )
@@ -289,9 +288,9 @@ func TestPlanProviderGateSignalDecisionTable(t *testing.T) {
 		verdicts map[string]routing.SignalGateVerdict
 		// expectations
 		disable, restore bool
-		claim                      *state.ProviderOwnership // expected published claim
-		claimGone                  bool
-		wantAction                 string
+		claim            *state.ProviderOwnership // expected published claim
+		claimGone        bool
+		wantAction       string
 	}{
 		{
 			name:  "fresh projected-exhaustion signal engages and claims the baseline",
@@ -487,39 +486,6 @@ func TestMergedStatusSignalReasonLeads(t *testing.T) {
 	}
 	if row.Gate == nil || row.Gate.Axis != state.OwnershipAxisSignal || row.Gate.EngagedRevision != 7 {
 		t.Fatalf("gate = %+v, want the signal attribution carried", row.Gate)
-	}
-}
-
-// TestProviderEditsCarrySignalNoticeReason proves a committed signal disable's
-// edit carries the sanitized signal reason for the notice, and reserve edits
-// carry none.
-func TestProviderEditsCarrySignalNoticeReason(t *testing.T) {
-	off := false
-	outcomes := []TargetOutcome{{
-		Prepare: &PrepareResult{ChangedEdits: []reconcile.FieldEdit{
-			{File: "config.yaml", Path: []string{"providers", "gp", "enabled"}, Enabled: &off},
-			{File: "config.yaml", Path: []string{"providers", "pp", "enabled"}, Enabled: &off},
-		}},
-		ProviderGates: []ProviderGateSummary{
-			{Provider: "gp", Action: GateActionDisabled, Axis: state.OwnershipAxisSignal, Signal: fptr64(-0.72), Threshold: fptr64(0)},
-			{Provider: "pp", Action: GateActionDisabled, Axis: state.OwnershipAxisReserve},
-		},
-	}}
-	edits := providerEdits(outcomes)
-	if len(edits) != 2 {
-		t.Fatalf("edits = %d, want 2", len(edits))
-	}
-	for _, e := range edits {
-		switch e.id {
-		case "gp":
-			if e.reason != "signal-gated (-0.72 <= +0.00)" {
-				t.Fatalf("gp reason = %q, want the signal attribution", e.reason)
-			}
-		case "pp":
-			if e.reason != "" {
-				t.Fatalf("pp reason = %q, want none for the reserve axis", e.reason)
-			}
-		}
 	}
 }
 

@@ -39,7 +39,7 @@ type helpDoc struct {
 
 // commandOrder is the display order for top-level commands in root help.
 var commandOrder = []string{
-	"init", "status", "check", "reconcile", "routing", "doctor", "history", "select", "select-eval", "notice-hook", "install-hook",
+	"init", "status", "check", "reconcile", "routing", "doctor", "history", "select", "select-eval",
 }
 
 // helpDocs maps each command path to its help content. Top-level commands use
@@ -132,14 +132,6 @@ var helpDocs = map[string]helpDoc{
 			{"--json", "Output JSON"},
 		},
 	},
-	"notice-hook": {
-		short: "Run one in-session hook event (installed by install-hook)",
-		long:  "Handle one Polytoken hook event: record the first valid notice as a baseline, converge newer notices only at idle post-turn boundaries, and surface model-drift information. Invoked by the hooks installed with install-hook; not for direct use.",
-		usage: []string{"polytoken-quota notice-hook [--notice PATH]"},
-		flags: []flagDoc{
-			{"--notice PATH", "Notice file to consume (defaults to the published path)"},
-		},
-	},
 	"select": {
 		short: "Recommend one registered model for a phase (never launches work)",
 		long:  "Recommend one candidate model for a selection phase. The task is read from stdin and disclosed to the configured Jev assessment; --difficulty assigns the difficulty yourself and keeps the task fully local (stdin is never read, no credential or consent is used). Recommendations never launch an agent or reserve quota. Output contains no task text, credential, or raw upstream response.",
@@ -163,18 +155,6 @@ var helpDocs = map[string]helpDoc{
 			{"--fixtures PATH", "Synthetic fixture document (version 1; non-sensitive synthetic cases)"},
 			{"--live", "Explicit gate: perform the remote evaluation; without it nothing is disclosed"},
 			{"--json", "Output JSON (version 1 envelope around the report)"},
-		},
-	},
-	"install-hook": {
-		short: "Install or remove the in-session Polytoken hook entries",
-		long:  "Idempotently add (or remove with --remove) the three hooks.json entries that route startup, prompt and post-turn events to notice-hook. Backs up hooks.json before writing and never touches unrelated entries.",
-		usage: []string{"polytoken-quota install-hook [--config-dir DIR] [--handler-path PATH] [--notice PATH] [--dry-run] [--remove]"},
-		flags: []flagDoc{
-			{"--config-dir DIR", "Polytoken config dir (default ~/.config/polytoken)"},
-			{"--handler-path PATH", "Handler binary path as seen inside agent containers"},
-			{"--notice PATH", "Notice path to bake into the handler (default: configured/default notice location)"},
-			{"--dry-run", "Print the diff without writing"},
-			{"--remove", "Remove the installed entries"},
 		},
 	},
 }

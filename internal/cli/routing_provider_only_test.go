@@ -73,11 +73,10 @@ func newCliToggleFixture(t *testing.T) (Dependencies, string, *toggleCommandRunn
 		t.Fatal(err)
 	}
 	desired := policy.Desired{
-		Version:     1,
-		Mode:        policy.ModeProviderOnly,
-		Providers:   map[policy.MappingID]policy.Mapping{"gp": {}, "pp": {}},
-		Global:      policy.Target{ID: "global", Root: globalRoot, Global: true},
-		Operational: policy.Operational{NoticePath: filepath.Join(base, "notice", "notice.json")},
+		Version:   1,
+		Mode:      policy.ModeProviderOnly,
+		Providers: map[policy.MappingID]policy.Mapping{"gp": {}, "pp": {}},
+		Global:    policy.Target{ID: "global", Root: globalRoot, Global: true},
 	}
 	runner := &toggleCommandRunner{}
 	coord := &service.Coordinator{

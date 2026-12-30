@@ -173,27 +173,6 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	if p, prepErr := BuildPrepareResult(targetID(global), plan, global.Resolved.CanonicalRoot, stagedDir); prepErr == nil {
 		prep = &p
 	}
-	// The notice debt mirrors the gate: keep debt whose committed value still
-	// matches the live field, and record this fresh committed edit so the
-	// notice explains the new provider state.
-	enabled := map[string]bool{}
-	for _, id := range sortedProviderIDs(desired) {
-		if p, v, k, err := providerEnabledField(fresh, id); err == nil && k {
-			enabled[id] = !p || v
-		}
-	}
-	// The committed value is the planned post-toggle field shape, not the
-	// toggle direction: an enable that restores a held-off baseline commits
-	// enabled=false, and a key removal commits default-enabled (true).
-	enabled[in.Provider] = !wantPresent || wantValue
-	reason := "manual routing disable"
-	if kind == txEnable {
-		reason = "manual routing enable"
-	}
-	next.PendingProviderNotice = reconcileProviderNoticeDebt(
-		observed.PendingProviderNotice, enabled, revision,
-		[]policyProviderEdit{{id: in.Provider, enabled: enabled[in.Provider], reason: reason}},
-	)
 
 	tx, err := c.buildTransaction(observed, next, global, plan, candidate, sha256.Sum256(raw))
 	if err != nil {
@@ -213,9 +192,6 @@ func (c *Coordinator) transactProviderManualToggle(ctx context.Context, observed
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: outcomes, Error: err}
-	}
-	if c.notifyProviderGate(desired, &next, providerEdits(outcomes)) {
-		_ = c.State.Save(next) // best-effort persist of notice bookkeeping
 	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: outcomes}
 }

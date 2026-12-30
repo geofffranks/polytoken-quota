@@ -144,22 +144,11 @@ func (c *Coordinator) transactProviderGateReconcile(ctx context.Context, observe
 	} else {
 		next.ProviderOwnership = res.Plan.RefusalOwnership
 	}
-	// Keep unpublished notice debt while the enrolled providers still have
-	// the committed enabled values it describes. Ownership metadata can move
-	// independently (for example, a conflict marker refresh or release).
-	freshEdits := providerEdits(res.Outcomes)
-	if res.Refusal != nil {
-		freshEdits = nil // A refusal cannot have committed fresh provider edits.
-	}
-	next.PendingProviderNotice = reconcileProviderNoticeDebt(observed.PendingProviderNotice, res.Plan.Enabled, revision, freshEdits)
 	next = c.retireSyntheticPendings(next)
 	next = c.recordTargetOutcomes(next, res.Outcomes)
 	c.step("save-state")
 	if err := c.State.Save(next); err != nil {
 		return Outcome{Accepted: false, DurabilityFailure: true, Revision: next.Revision, Targets: res.Outcomes, Error: err}
-	}
-	if res.Refusal == nil && c.notifyProviderGate(desired, &next, providerEdits(res.Outcomes)) {
-		_ = c.State.Save(next) // best-effort persist of notice bookkeeping
 	}
 	return Outcome{Accepted: true, Revision: next.Revision, Targets: res.Outcomes}
 }
@@ -324,10 +313,6 @@ func (c *Coordinator) publishProviderGate(ctx context.Context, desired policy.De
 	next := observed
 	next.Revision = revision
 	next.ProviderOwnership = plan.PublishedOwnership
-	// Record notice debt alongside the intended provider state.
-	next.PendingProviderNotice = reconcileProviderNoticeDebt(
-		observed.PendingProviderNotice, plan.Enabled, revision, providerPlanNoticeEdits(plan),
-	)
 	tx, err := c.buildTransaction(observed, next, global, txPlan, candidate, sha256.Sum256(original))
 	if err != nil {
 		return observed, fmt.Errorf("service: prepare provider gate publication: %w", err)
@@ -601,7 +586,7 @@ func planProviderGate(desired policy.Desired, observed state.State, globalConfig
 			plan.Changed = true
 			summary.Action = GateActionDisabled
 			// The signal reason rides the summary so the durable signal_gated
-			// event (and any notice) carries why the gate engaged.
+			// event carries why the gate engaged.
 			if verdict.Reason != "" {
 				summary.Detail = verdict.Reason
 			}

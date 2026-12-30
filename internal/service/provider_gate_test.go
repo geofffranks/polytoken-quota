@@ -10,16 +10,12 @@ package service
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/geofffranks/polytoken-quota/internal/notice"
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/publish"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
@@ -147,11 +143,10 @@ func newGateFixture(t *testing.T, enrolled, projects []string) *gateFixture {
 	f.store = state.Store{Path: f.statePath, Now: f.clock.Now, RecoveredRetention: 24 * time.Hour}
 
 	f.desired = policy.Desired{
-		Version:     1,
-		Mode:        policy.ModeProviderOnly,
-		Providers:   map[policy.MappingID]policy.Mapping{},
-		Global:      policy.Target{ID: "global", Root: f.globalRoot, Global: true},
-		Operational: policy.Operational{NoticePath: filepath.Join(f.base, "notice", "notice.json")},
+		Version:   1,
+		Mode:      policy.ModeProviderOnly,
+		Providers: map[policy.MappingID]policy.Mapping{},
+		Global:    policy.Target{ID: "global", Root: f.globalRoot, Global: true},
 	}
 	for _, id := range enrolled {
 		f.desired.Providers[policy.MappingID(id)] = policy.Mapping{}
@@ -222,32 +217,6 @@ func (f *gateFixture) coordinatorWith(pub Publisher) *Coordinator {
 func (f *gateFixture) journalExists() bool {
 	_, err := os.Stat(f.journalPath)
 	return err == nil
-}
-
-// gateNoticeDoc is the decoded provider notice document under test.
-// TargetsHint stays nil for a provider-only document: a legacy-shaped notice
-// carrying a "targets" key would surface here instead.
-type gateNoticeDoc struct {
-	Schema       int                    `json:"schema"`
-	Revision     uint64                 `json:"revision"`
-	PublishedAt  string                 `json:"published_at"`
-	ProviderOnly bool                   `json:"provider_only"`
-	Providers    []notice.ProviderState `json:"providers"`
-	TargetsHint  json.RawMessage        `json:"targets"`
-}
-
-// readGateNotice decodes the notice document at path.
-func readGateNotice(t *testing.T, path string) gateNoticeDoc {
-	t.Helper()
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read notice: %v", err)
-	}
-	var doc gateNoticeDoc
-	if err := json.Unmarshal(body, &doc); err != nil {
-		t.Fatalf("decode notice %s: %v", body, err)
-	}
-	return doc
 }
 
 func (f *gateFixture) requireNoPendingEdit(t *testing.T, st state.State) {
@@ -473,11 +442,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 		// Reserve/disabled claims and legacy claims are never signal-held, so
 		// these gate transitions append no routing events.
 		wantEvents int
-		// wantProviders is the exact committed provider state list the
-		// published notice must carry (nil: no notice at all). It is written
-		// by hand per case — never derived from providerEdits — so the notice
-		// body is asserted against the actual committed effect (CQ-2).
-		wantProviders []notice.ProviderState
 	}{
 		{
 			name:        "reserve gates off an enabled provider and records the true baseline",
@@ -488,7 +452,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			},
 			wantOwnership: map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true, Axis: state.OwnershipAxisReserve, EngagedRevision: 8}},
 			wantEvents:    0,
-			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: false}},
 		},
 		{
 			name:        "disabled gates off an absent-key provider and records the absent baseline",
@@ -500,7 +463,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			},
 			wantOwnership: map[string]state.ProviderOwnership{"gp": {BaselinePresent: false, Owned: true, Axis: state.OwnershipAxisDisabled, EngagedRevision: 8}},
 			wantEvents:    0,
-			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: false}},
 		},
 		{
 			name:        "normal restores an absent baseline by removing the key",
@@ -512,9 +474,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			},
 			wantClaimGone: true,
 			wantEvents:    0,
-			// Removing the absent-baseline key re-enables the provider; the
-			// notice must report the committed effect, not the edit shape.
-			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: true}},
 		},
 		{
 			name:        "normal restores an explicit true baseline",
@@ -526,7 +485,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			},
 			wantClaimGone: true,
 			wantEvents:    0,
-			wantProviders: []notice.ProviderState{{ID: "gp", Enabled: true}},
 		},
 		{
 			name:        "normal releases a claim without editing when live already equals an explicit false baseline",
@@ -538,7 +496,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			},
 			wantClaimGone: true,
 			wantEvents:    0,
-			wantProviders: nil,
 		},
 	}
 
@@ -590,21 +547,6 @@ func TestProviderGateReserveDisabledAndNormalBaseline(t *testing.T) {
 			}
 			if f.journalExists() {
 				t.Fatal("journal left behind after a committed publish")
-			}
-			noticePath := f.desired.Operational.NoticePath
-			_, noticeErr := os.Stat(noticePath)
-			wantNotice := tc.wantProviders != nil
-			if wantNotice != (noticeErr == nil) {
-				t.Fatalf("provider notice exists=%v want=%v (err=%v)", noticeErr == nil, wantNotice, noticeErr)
-			}
-			if wantNotice {
-				doc := readGateNotice(t, noticePath)
-				if !doc.ProviderOnly || doc.Revision != 8 || len(doc.TargetsHint) != 0 {
-					t.Fatalf("provider notice has incorrect shape: %+v", doc)
-				}
-				if !reflect.DeepEqual(doc.Providers, tc.wantProviders) {
-					t.Fatalf("notice providers=%+v want %+v", doc.Providers, tc.wantProviders)
-				}
 			}
 		})
 	}
@@ -910,22 +852,6 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		if own := st.ProviderOwnership["gp"]; !own.Owned || !own.BaselinePresent {
 			t.Fatalf("ownership=%+v want the recorded claim", own)
 		}
-		// The check --reconcile path publishes the PROVIDER notice, never the
-		// legacy chain document (CQ-1): a legacy shape would carry no provider
-		// status and trigger false chain-drift warnings in hooked sessions.
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		if !doc.ProviderOnly || doc.Revision != 3 || doc.TargetsHint != nil {
-			t.Fatalf("check --reconcile notice shape: %+v", doc)
-		}
-		if want := []notice.ProviderState{{ID: "gp", Enabled: false}}; !reflect.DeepEqual(doc.Providers, want) {
-			t.Fatalf("check --reconcile notice providers=%+v want %+v", doc.Providers, want)
-		}
-		// The republication debt is recorded with the commit, so a crash
-		// between the state save and the notice publication still converges
-		// once publication succeeds here.
-		if st.PendingProviderNotice != nil {
-			t.Fatalf("notice debt not cleared after confirmed publication: %+v", st.PendingProviderNotice)
-		}
 	})
 
 	t.Run("check --reconcile keeps the poll independent when the gate refuses", func(t *testing.T) {
@@ -956,308 +882,13 @@ func TestProviderGateCheckReconcileQuotaHistoryIndependent(t *testing.T) {
 		if len(st.EventHistory.Events) != 0 {
 			t.Fatalf("durable events=%d want 0 on refusal", len(st.EventHistory.Events))
 		}
-		// A refused gate publishes no notice of any shape.
-		if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
-			t.Fatalf("refused gate published a notice (stat err=%v)", err)
-		}
 		f.requireNoPendingEdit(t, st)
-	})
-}
-
-// TestProviderGateRepublishesLostNotice proves the notice channel converges
-// after a lost publication (CQ-3): a publish failure at the provider-changing
-// revision records a republication debt, and the next no-edit pass republishes
-// the same provider states at that revision without waiting for another
-// byte-changing edit.
-func TestProviderGateRepublishesLostNotice(t *testing.T) {
-	t.Run("publish failure retries on the next steady pass", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		// Point the notice path under a regular FILE: Publish's directory
-		// creation fails deterministically until the file is removed.
-		noticeParent := filepath.Dir(f.desired.Operational.NoticePath)
-		if err := os.WriteFile(noticeParent, []byte("not a directory"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
-
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.Error != nil || out.Revision != 8 {
-			t.Fatalf("out=%+v err=%v", out, out.Error)
-		}
-		if _, err := os.Stat(f.desired.Operational.NoticePath); err == nil {
-			t.Fatal("notice published despite the fault")
-		}
-		st := f.loadState()
-		wantDebt := &state.PendingProviderNotice{Revision: 8, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-		if !reflect.DeepEqual(st.PendingProviderNotice, wantDebt) {
-			t.Fatalf("notice debt=%+v want %+v", st.PendingProviderNotice, wantDebt)
-		}
-		found := false
-		for _, e := range st.EventHistory.Events {
-			if e.Category == state.EventNotice && e.Result == state.EventFailed && e.Action == "notice-publish" {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("no notice-publish failure event: %+v", st.EventHistory.Events)
-		}
-
-		// Heal the fault and run a steady pass: the claim holds, the gate
-		// makes no edits, and the lost notice is republished verbatim.
-		if err := os.Remove(noticeParent); err != nil {
-			t.Fatal(err)
-		}
-		out2 := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out2.Accepted || out2.Error != nil || out2.Revision != 9 || out2.PendingCount() != 0 {
-			t.Fatalf("out2=%+v err=%v", out2, out2.Error)
-		}
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		if !doc.ProviderOnly || doc.Revision != 8 || doc.TargetsHint != nil {
-			t.Fatalf("republished notice shape: %+v", doc)
-		}
-		if want := []notice.ProviderState{{ID: "gp", Enabled: false}}; !reflect.DeepEqual(doc.Providers, want) {
-			t.Fatalf("republished notice providers=%+v want %+v", doc.Providers, want)
-		}
-		if st := f.loadState(); st.PendingProviderNotice != nil {
-			t.Fatalf("notice debt not cleared after republication: %+v", st.PendingProviderNotice)
-		}
-	})
-
-	t.Run("fresh provider publication runs on_change once, retry does not", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		logPath := filepath.Join(f.base, "action.log")
-		action := filepath.Join(f.base, "action.sh")
-		if err := os.WriteFile(action, []byte("#!/bin/sh\nprintf 'run\\n' >> "+logPath+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		f.desired.Operational.OnChange = []policy.OnChangeAction{{Run: action, TimeoutSeconds: 5}}
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
-		coord := f.coordinator()
-		out := coord.Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.Error != nil {
-			t.Fatalf("first reconcile out=%+v err=%v", out, out.Error)
-		}
-		if got := strings.Count(readTestFile(t, logPath), "run"); got != 1 {
-			t.Fatalf("on_change runs after fresh commit = %d, want 1", got)
-		}
-		st := f.loadState()
-		st.PendingProviderNotice = &state.PendingProviderNotice{Revision: out.Revision, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-		if err := f.store.Save(st); err != nil {
-			t.Fatal(err)
-		}
-		if out = coord.Reconcile(context.Background(), false, false, false); !out.Accepted || out.Error != nil {
-			t.Fatalf("retry reconcile out=%+v err=%v", out, out.Error)
-		}
-		if got := strings.Count(readTestFile(t, logPath), "run"); got != 1 {
-			t.Fatalf("debt-only retry ran on_change again: %d", got)
-		}
-	})
-
-	t.Run("debt recorded before a crash republishes without edits", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		// Live field already false; quota holds the intact claim. Simulate the
-		// crash window: the revision-7 commit recorded its notice debt but the
-		// process died before publishing.
-		f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "false"}))
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}},
-			map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}})
-		st := f.loadState()
-		st.PendingProviderNotice = &state.PendingProviderNotice{Revision: 7, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-		if err := f.store.Save(st); err != nil {
-			t.Fatal(err)
-		}
-
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.Error != nil || out.Revision != 8 || out.PendingCount() != 0 {
-			t.Fatalf("out=%+v err=%v", out, out.Error)
-		}
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		if !doc.ProviderOnly || doc.Revision != 7 {
-			t.Fatalf("republished notice shape: %+v", doc)
-		}
-		if want := []notice.ProviderState{{ID: "gp", Enabled: false}}; !reflect.DeepEqual(doc.Providers, want) {
-			t.Fatalf("republished notice providers=%+v want %+v", doc.Providers, want)
-		}
-		if st := f.loadState(); st.PendingProviderNotice != nil {
-			t.Fatalf("notice debt not cleared: %+v", st.PendingProviderNotice)
-		}
-	})
-
-	t.Run("override pass with matching debt keeps the debt", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "true"}))
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}},
-			map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}})
-		st := f.loadState()
-		st.PendingProviderNotice = &state.PendingProviderNotice{Revision: 6, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: true}}}
-		if err := f.store.Save(st); err != nil {
-			t.Fatal(err)
-		}
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.PendingCount() != 0 {
-			t.Fatalf("out=%+v want an accepted override pass", out)
-		}
-		// The fresh override edit (gp disabled) takes precedence in the
-		// published notice; the older matching debt is superseded.
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		want := []notice.ProviderState{{ID: "gp", Enabled: false}}
-		if !reflect.DeepEqual(doc.Providers, want) {
-			t.Fatalf("notice providers=%+v want %+v", doc.Providers, want)
-		}
-		if got := f.loadState().PendingProviderNotice; got != nil {
-			t.Fatalf("notice debt not cleared after confirmed publication: %+v", got)
-		}
-	})
-
-	t.Run("fresh provider edit merges with unrelated unpublished debt", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp", "pp"}, nil)
-		f.writeGlobalConfig(globalConfigWith(map[string]string{"pp": "false"}))
-		f.seedState(7, map[string]state.ProviderState{
-			"gp": {Quota: state.QuotaLow, Availability: state.Available},
-			"pp": {Quota: state.QuotaNormal, Availability: state.Available},
-		}, map[string]state.ProviderOwnership{"pp": {BaselinePresent: true, BaselineValue: true, Owned: true}})
-		st := f.loadState()
-		st.PendingProviderNotice = &state.PendingProviderNotice{Revision: 6, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-		if err := f.store.Save(st); err != nil {
-			t.Fatal(err)
-		}
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.Error != nil {
-			t.Fatalf("out=%+v err=%v", out, out.Error)
-		}
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		want := []notice.ProviderState{{ID: "gp", Enabled: false}, {ID: "pp", Enabled: true}}
-		if !reflect.DeepEqual(doc.Providers, want) {
-			t.Fatalf("merged notice providers=%+v want %+v", doc.Providers, want)
-		}
-		if doc.Revision != out.Revision {
-			t.Fatalf("merged notice revision=%d want fresh revision %d", doc.Revision, out.Revision)
-		}
-	})
-
-	t.Run("ownership movement invalidates debt only when committed bytes differ", func(t *testing.T) {
-		f := newGateFixture(t, []string{"gp"}, nil)
-		// The operator restored the exact baseline themselves: the release
-		// moves ownership, so a debt describing older states must never be
-		// republished.
-		f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaNormal, Availability: state.Available}},
-			map[string]state.ProviderOwnership{"gp": {BaselinePresent: true, BaselineValue: true, Owned: true}})
-		st := f.loadState()
-		st.PendingProviderNotice = &state.PendingProviderNotice{Revision: 5, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-		if err := f.store.Save(st); err != nil {
-			t.Fatal(err)
-		}
-
-		out := f.coordinator().Reconcile(context.Background(), false, false, false)
-		if !out.Accepted || out.Error != nil || out.PendingCount() != 0 {
-			t.Fatalf("out=%+v err=%v", out, out.Error)
-		}
-		if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
-			t.Fatalf("stale debt republished a notice (err=%v)", err)
-		}
-		if st := f.loadState(); st.PendingProviderNotice != nil {
-			t.Fatalf("stale notice debt not invalidated: %+v", st.PendingProviderNotice)
-		}
 	})
 }
 
 // TestProviderEnabledFieldStrictDuplicateKeys proves the ownership read never
 // derives bookkeeping from ambiguous bytes (ADV-3): duplicated keys under the
 // providers section are a refusal, not a last-key-wins fact.
-func TestProviderGateNoticeDebtSurvivesPostCommitStateFailure(t *testing.T) {
-	f := newGateFixture(t, []string{"gp"}, nil)
-	f.seedState(7, map[string]state.ProviderState{"gp": {Quota: state.QuotaLow, Availability: state.Available}}, nil)
-	f.store.Fault = func() error { return fmt.Errorf("injected post-gate state fsync failure") }
-	out := f.coordinator().Reconcile(context.Background(), false, false, false)
-	if out.Accepted || !out.DurabilityFailure {
-		t.Fatalf("out=%+v want post-gate state durability failure", out)
-	}
-	if got := f.readGlobalConfig(); got == f.globalConfig {
-		t.Fatal("provider edit was not committed before the injected state failure")
-	}
-	if f.journalExists() {
-		t.Fatal("publisher journal should already be committed and removed")
-	}
-
-	f.store.Fault = nil
-	out = f.coordinator().Reconcile(context.Background(), false, false, false)
-	if !out.Accepted || out.Error != nil {
-		t.Fatalf("recovery reconcile out=%+v err=%v", out, out.Error)
-	}
-	if f.journalExists() {
-		t.Fatal("journal remains after successful roll-forward")
-	}
-	debt := f.loadState().PendingProviderNotice
-	if debt != nil {
-		t.Fatalf("notice debt remained after retry publication: %+v", debt)
-	}
-	doc := readGateNotice(t, f.desired.Operational.NoticePath)
-	if doc.Revision != 8 || !reflect.DeepEqual(doc.Providers, []notice.ProviderState{{ID: "gp", Enabled: false}}) {
-		t.Fatalf("recovered notice=%+v want revision 8 and provider gp disabled", doc)
-	}
-}
-
-func TestProviderGateDropsDebtForDeEnrolledProvider(t *testing.T) {
-	f := newGateFixture(t, []string{"gp"}, nil)
-	f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "true"}))
-	f.seedState(7, map[string]state.ProviderState{}, nil)
-	st := f.loadState()
-	st.PendingProviderNotice = &state.PendingProviderNotice{Revision: 6, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-	if err := f.store.Save(st); err != nil {
-		t.Fatal(err)
-	}
-	delete(f.desired.Providers, policy.MappingID("gp"))
-
-	out := f.coordinator().Reconcile(context.Background(), false, false, false)
-	if !out.Accepted || out.Error != nil || out.PendingCount() != 0 {
-		t.Fatalf("out=%+v err=%v", out, out.Error)
-	}
-	if got := f.loadState().PendingProviderNotice; got != nil {
-		t.Fatalf("de-enrolled provider notice debt not cleared: %+v", got)
-	}
-	if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
-		t.Fatalf("stale de-enrolled provider notice published (err=%v)", err)
-	}
-}
-
-func TestProviderNoticeDebtSurvivesUnrelatedPlanningError(t *testing.T) {
-	for _, checkReconcile := range []bool{false, true} {
-		name := "reconcile"
-		if checkReconcile {
-			name = "check --reconcile"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newGateFixture(t, []string{"gp", "pp"}, nil)
-			config := globalConfigWith(map[string]string{"gp": "false"}) + "\n"
-			// A duplicate key in pp makes planning fail after gp was read.
-			config = strings.Replace(config, "    enabled: true\n  zz:\n", "    enabled: true\n    enabled: false\n  zz:\n", 1)
-			f.writeGlobalConfig(config)
-			f.seedState(7, map[string]state.ProviderState{}, nil)
-			st := f.loadState()
-			want := &state.PendingProviderNotice{Revision: 6, Providers: []state.ProviderNoticeState{{ID: "gp", Enabled: false}}}
-			st.PendingProviderNotice = want
-			if err := f.store.Save(st); err != nil {
-				t.Fatal(err)
-			}
-
-			var out Outcome
-			if checkReconcile {
-				coord := f.coordinator()
-				coord.QuotaPoller = &fakePoller{results: map[string]quota.QuotaSnapshot{}}
-				out = coord.QuotaCheck(context.Background(), "", true, false)
-			} else {
-				out = f.coordinator().Reconcile(context.Background(), false, false, false)
-			}
-			if out.PendingCount() == 0 {
-				t.Fatalf("out=%+v want refusal with pending target", out)
-			}
-			if got := f.loadState().PendingProviderNotice; !reflect.DeepEqual(got, want) {
-				t.Fatalf("planning refusal changed debt: got %+v want %+v", got, want)
-			}
-		})
-	}
-}
-
 func TestProviderEnabledFieldStrictDuplicateKeys(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -1315,9 +946,6 @@ func TestProviderGateRefusesDuplicateProviderConfig(t *testing.T) {
 		}
 		st := f.loadState()
 		f.requireNoPendingEdit(t, st)
-		if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
-			t.Fatal("refused pass published a notice")
-		}
 	})
 
 	t.Run("normal mode keeps a held claim instead of releasing on ambiguous bytes", func(t *testing.T) {

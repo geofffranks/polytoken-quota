@@ -379,21 +379,12 @@ func TestProviderOnlyManualEnableRestoresAndReenables(t *testing.T) {
 	if _, held := st4.ProviderOwnership["gp"]; held {
 		t.Fatalf("signal claim not released: %+v", st4.ProviderOwnership)
 	}
-	if st4.PendingProviderNotice != nil {
-		t.Fatalf("signal-claim enable left notice debt: %+v", st4.PendingProviderNotice)
-	}
-	doc4 := readGateNotice(t, f4.desired.Operational.NoticePath)
-	if len(doc4.Providers) != 1 || doc4.Providers[0].ID != "gp" || !doc4.Providers[0].Enabled {
-		t.Fatalf("signal-claim enable notice = %+v want gp enabled=true", doc4.Providers)
-	}
 }
 
-// TestProviderOnlyManualToggleOverOperatorHeldOffField pins the notice truth
-// for the gate's own restore semantics: when quota's disable claimed an
-// operator-held-off (enabled: false) baseline, a later manual enable restores
-// that baseline — the provider stays disabled — and both the disable and the
-// enable must record enabled=false in the published notice, never the toggle
-// direction.
+// TestProviderOnlyManualToggleOverOperatorHeldOffField pins the gate's own
+// restore semantics: when quota's disable claimed an operator-held-off
+// (enabled: false) baseline, a later manual enable restores that baseline —
+// the provider stays disabled and the claim is released.
 func TestProviderOnlyManualToggleOverOperatorHeldOffField(t *testing.T) {
 	f := newGateFixture(t, []string{"gp", "pp"}, nil)
 	f.writeGlobalConfig(globalConfigWith(map[string]string{"gp": "false"}))
@@ -406,14 +397,6 @@ func TestProviderOnlyManualToggleOverOperatorHeldOffField(t *testing.T) {
 	if got := f.readGlobalConfig(); got != globalConfigWith(map[string]string{"gp": "false"}) {
 		t.Fatal("disable changed the operator-held-off field")
 	}
-	doc := readGateNotice(t, f.desired.Operational.NoticePath)
-	if len(doc.Providers) != 1 || doc.Providers[0].ID != "gp" || doc.Providers[0].Enabled {
-		t.Fatalf("disable notice = %+v want gp enabled=false", doc.Providers)
-	}
-	if st := f.loadState(); st.PendingProviderNotice != nil {
-		t.Fatalf("disable notice debt not cleared after publish: %+v", st.PendingProviderNotice)
-	}
-
 	ena := f.coordinator().Enable(context.Background(), "gp")
 	if !ena.Accepted || ena.Error != nil {
 		t.Fatalf("enable out=%+v err=%v", ena, ena.Error)
@@ -421,14 +404,7 @@ func TestProviderOnlyManualToggleOverOperatorHeldOffField(t *testing.T) {
 	if got := f.readGlobalConfig(); got != globalConfigWith(map[string]string{"gp": "false"}) {
 		t.Fatal("enable did not restore the held-off baseline")
 	}
-	doc2 := readGateNotice(t, f.desired.Operational.NoticePath)
-	if len(doc2.Providers) != 1 || doc2.Providers[0].ID != "gp" || doc2.Providers[0].Enabled {
-		t.Fatalf("enable notice = %+v want gp enabled=false (the enable restored a held-off baseline)", doc2.Providers)
-	}
 	st2 := f.loadState()
-	if st2.PendingProviderNotice != nil {
-		t.Fatalf("enable notice debt not cleared after publish: %+v", st2.PendingProviderNotice)
-	}
 	if _, held := st2.ProviderOwnership["gp"]; held {
 		t.Fatalf("claim not released: %+v", st2.ProviderOwnership)
 	}

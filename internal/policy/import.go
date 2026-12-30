@@ -560,15 +560,6 @@ func marshalDesired(d Desired) ([]byte, error) {
 			ValidationTimeout:  d.Operational.ValidationTimeout.String(),
 			LockWait:           d.Operational.LockWait.String(),
 			RecoveredRetention: d.Operational.RecoveredRetention.String(),
-			NoticePath:         d.Operational.NoticePath,
-		}
-		for _, a := range d.Operational.OnChange {
-			outOps.OnChange = append(outOps.OnChange, outOnChange{
-				Run:            a.Run,
-				Args:           a.Args,
-				Env:            a.Env,
-				TimeoutSeconds: a.TimeoutSeconds,
-			})
 		}
 		doc.Operational = &outOps
 	}
@@ -704,28 +695,14 @@ type outOperational struct {
 	ValidationTimeout  string `yaml:"validation_timeout"`
 	LockWait           string `yaml:"lock_wait"`
 	RecoveredRetention string `yaml:"recovered_retention"`
-	NoticePath         string `yaml:"notice_path,omitempty"`
-	// OnChange round-trips operator-configured post-commit actions; omitted
-	// entirely when empty.
-	OnChange []outOnChange `yaml:"on_change,omitempty"`
-}
-
-type outOnChange struct {
-	Run            string            `yaml:"run"`
-	Args           []string          `yaml:"args,omitempty"`
-	Env            map[string]string `yaml:"env,omitempty"`
-	TimeoutSeconds int               `yaml:"timeout_seconds,omitempty"`
 }
 
 // operationalIsZero reports whether every operational field is at its zero
-// value (no durations, notice path, or actions). It
-// replaces direct struct comparison now that Operational contains a slice.
+// value (no durations).
 func operationalIsZero(op Operational) bool {
 	return op.ValidationTimeout == 0 &&
 		op.LockWait == 0 &&
-		op.RecoveredRetention == 0 &&
-		op.NoticePath == "" &&
-		len(op.OnChange) == 0
+		op.RecoveredRetention == 0
 }
 
 type outSelection struct {

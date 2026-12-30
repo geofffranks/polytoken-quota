@@ -45,12 +45,11 @@ type modelProvider struct {
 
 // metaSnapshot holds the State-level fields no machine operation may change.
 type metaSnapshot struct {
-	schema                   int
-	revision                 uint64
-	onChangeExecutedRevision uint64
-	nextEventSequence        uint64
-	nextArrivalSequence      uint64
-	refreshFailed            []Diagnostic
+	schema              int
+	revision            uint64
+	nextEventSequence   uint64
+	nextArrivalSequence uint64
+	refreshFailed       []Diagnostic
 }
 
 type modelState struct {
@@ -463,9 +462,6 @@ func compareAll(tb propTB, stage string, s State, model modelState) {
 	if s.Revision != meta.revision {
 		tb.Errorf("%s: revision=%d want %d", stage, s.Revision, meta.revision)
 	}
-	if s.OnChangeExecutedRevision != meta.onChangeExecutedRevision {
-		tb.Errorf("%s: onChangeExecutedRevision=%d want %d", stage, s.OnChangeExecutedRevision, meta.onChangeExecutedRevision)
-	}
 	if s.NextEventSequence != meta.nextEventSequence {
 		tb.Errorf("%s: nextEventSequence=%d want %d", stage, s.NextEventSequence, meta.nextEventSequence)
 	}
@@ -615,25 +611,23 @@ func markerSnapshot(id string, rank int) *quota.QuotaSnapshot {
 
 // buildSeed constructs the production state and the independent model from
 // the same generated facts, without calling any production helper.
-func buildSeed(specs []seedProviderSpec, revision, onChangeExecutedRevision uint64) (State, modelState) {
+func buildSeed(specs []seedProviderSpec, revision uint64) (State, modelState) {
 	s := State{
-		Schema:                   CurrentSchema,
-		Revision:                 revision,
-		Providers:                make(map[string]ProviderState, len(specs)),
-		RefreshFailed:            []Diagnostic{{Code: "probe", Provider: providerPool[0], Summary: "synthetic marker", At: baseTime}},
-		NextEventSequence:        41,
-		NextArrivalSequence:      57,
-		OnChangeExecutedRevision: onChangeExecutedRevision,
+		Schema:              CurrentSchema,
+		Revision:            revision,
+		Providers:           make(map[string]ProviderState, len(specs)),
+		RefreshFailed:       []Diagnostic{{Code: "probe", Provider: providerPool[0], Summary: "synthetic marker", At: baseTime}},
+		NextEventSequence:   41,
+		NextArrivalSequence: 57,
 	}
 	model := modelState{
 		providers: make(map[string]modelProvider, len(specs)),
 		meta: metaSnapshot{
-			schema:                   CurrentSchema,
-			revision:                 revision,
-			onChangeExecutedRevision: onChangeExecutedRevision,
-			nextEventSequence:        41,
-			nextArrivalSequence:      57,
-			refreshFailed:            []Diagnostic{{Code: "probe", Provider: providerPool[0], Summary: "synthetic marker", At: baseTime}},
+			schema:              CurrentSchema,
+			revision:            revision,
+			nextEventSequence:   41,
+			nextArrivalSequence: 57,
+			refreshFailed:       []Diagnostic{{Code: "probe", Provider: providerPool[0], Summary: "synthetic marker", At: baseTime}},
 		},
 	}
 	for _, sp := range specs {
@@ -689,13 +683,12 @@ func TestPropertyStateHistoryReplay(t *testing.T) {
 		ids := rapid.SliceOfNDistinct(rapid.SampledFrom(providerPool), 0, len(providerPool), rapid.ID[string]).
 			Draw(t, "tracked")
 		revision := uint64(rapid.IntRange(1, 5).Draw(t, "revision"))
-		onChangeRev := uint64(rapid.IntRange(0, 3).Draw(t, "onChangeRevision"))
 
 		specs := make([]seedProviderSpec, 0, len(ids))
 		for _, id := range ids {
 			specs = append(specs, seedProviderSpecGen(id).Draw(t, "seed["+id+"]"))
 		}
-		s, model := buildSeed(specs, revision, onChangeRev)
+		s, model := buildSeed(specs, revision)
 
 		// Bounded histories: at most 64 operations per case, from empty to
 		// long, with singleton and all-rejected sequences reachable.
@@ -1075,12 +1068,11 @@ func TestMixedHistoryDeepSnapshot(t *testing.T) {
 	unavailable := Unavailable
 
 	s := State{
-		Schema:                   CurrentSchema,
-		Revision:                 2,
-		NextEventSequence:        41,
-		NextArrivalSequence:      57,
-		OnChangeExecutedRevision: 1,
-		RefreshFailed:            []Diagnostic{{Code: "probe", Provider: "codex", Summary: "synthetic marker", At: baseTime}},
+		Schema:              CurrentSchema,
+		Revision:            2,
+		NextEventSequence:   41,
+		NextArrivalSequence: 57,
+		RefreshFailed:       []Diagnostic{{Code: "probe", Provider: "codex", Summary: "synthetic marker", At: baseTime}},
 		Providers: map[string]ProviderState{
 			"codex": {Quota: QuotaLow, Availability: Available, QuotaAt: t1, QuotaArrival: 2},
 			"zai":   {Quota: "", Availability: Unavailable, ManualDisabled: true, ManualDisabledAt: t1},
@@ -1103,12 +1095,11 @@ func TestMixedHistoryDeepSnapshot(t *testing.T) {
 			},
 		},
 		meta: metaSnapshot{
-			schema:                   CurrentSchema,
-			revision:                 2,
-			onChangeExecutedRevision: 1,
-			nextEventSequence:        41,
-			nextArrivalSequence:      57,
-			refreshFailed:            []Diagnostic{{Code: "probe", Provider: "codex", Summary: "synthetic marker", At: baseTime}},
+			schema:              CurrentSchema,
+			revision:            2,
+			nextEventSequence:   41,
+			nextArrivalSequence: 57,
+			refreshFailed:       []Diagnostic{{Code: "probe", Provider: "codex", Summary: "synthetic marker", At: baseTime}},
 		},
 	}
 

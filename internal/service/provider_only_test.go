@@ -176,6 +176,8 @@ global:
   full: [codex/gpt-5.6-sol]
 operational:
   validation_timeout: 45s
+  lock_wait: 15s
+  # The retired notice key stays loadable; it is ignored, not preserved.
   notice_path: /tmp/pq-notice.json
 `
 
@@ -302,7 +304,7 @@ func TestProviderOnlyMigrationPreviewAndLegacyBytePreservation(t *testing.T) {
 	if len(loaded.Projects) != 0 {
 		t.Fatalf("migrated projects=%+v, want none", loaded.Projects)
 	}
-	if loaded.Operational.NoticePath != "/tmp/pq-notice.json" {
+	if loaded.Operational.ValidationTimeout != 45*time.Second || loaded.Operational.LockWait != 15*time.Second {
 		t.Fatalf("operational section not preserved: %+v", loaded.Operational)
 	}
 	backup, err := os.ReadFile(desiredPath + policy.PolicyBackupSuffix)

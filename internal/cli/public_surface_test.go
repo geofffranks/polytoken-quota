@@ -28,9 +28,7 @@ import (
 // after a committed provider enabled change), so "reload" is legitimate
 // documented vocabulary in the reload mechanism and its callers. The
 // remaining advisory bans still apply everywhere: status, doctor, and CLI
-// diagnostics must never tell the user to restart sessions. internal/notice
-// (the retired former mechanism) stays excluded from the scan until its
-// retirement removes the package.
+// diagnostics must never tell the user to restart sessions.
 var bannedAdvisoryFragments = []string{
 	"running_session_advisory",
 	"RunningSessionAdvisory",
@@ -40,12 +38,9 @@ var bannedAdvisoryFragments = []string{
 }
 
 // advisoryExcludedDirs are the internal/ packages exempt from the advisory
-// scan: internal/notice is the retired former reload mechanism and names it
-// throughout; its exclusion disappears with the package in the retirement
-// commit.
-var advisoryExcludedDirs = map[string]bool{
-	"notice": true,
-}
+// scan. The retired notice-hook mechanism (internal/notice) is gone, so no
+// package is exempt: the advisory bans apply to every internal/ package.
+var advisoryExcludedDirs = map[string]bool{}
 
 // removedCommandNames are the former top-level commands that must not appear as
 // real commands in the usage/help text, nor be suggested to users as runnable
@@ -54,6 +49,8 @@ var removedCommandNames = []string{
 	"sync",
 	"quota",
 	"state",
+	"notice-hook",
+	"install-hook",
 }
 
 // polytokenPrefix is the binary-name stem that precedes "quota" in
@@ -246,7 +243,7 @@ func TestPublicSurfaceHasNoObsoleteCommandsOrAdvisory(t *testing.T) {
 		var stderr bytes.Buffer
 		Run(context.Background(), []string{}, io.Reader(strings.NewReader("")), io.Discard, &stderr, Dependencies{})
 		help := stderr.String()
-		wantCommands := []string{"init", "status", "check", "reconcile", "routing", "doctor", "history", "notice-hook", "install-hook"}
+		wantCommands := []string{"init", "status", "check", "reconcile", "routing", "doctor", "history", "select", "select-eval"}
 		// Isolate the commands-listing line so the program name
 		// ("polytoken-quota") is not mistaken for the removed "quota" command.
 		var commandsLine string
@@ -268,9 +265,9 @@ func TestPublicSurfaceHasNoObsoleteCommandsOrAdvisory(t *testing.T) {
 				t.Errorf("usage must not list removed command %q: %q", c, help)
 			}
 		}
-		// The retired CodexBar-era `hook` command must not return, but its
-		// successor `notice-hook` is a real command: match "hook" only as a
-		// space-delimited token, not inside the hyphenated successor.
+		// The retired CodexBar-era `hook` command and the retired notice-hook
+		// mechanism must not return: match "hook" only as a space-delimited
+		// token.
 		if re := regexp.MustCompile(`(?i)(^|\s)hook(\s|$)`); re.MatchString(commandsLine) {
 			t.Errorf("usage must not list the removed bare %q command: %q", "hook", help)
 		}

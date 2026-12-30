@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/geofffranks/polytoken-quota/internal/notice"
 	"github.com/geofffranks/polytoken-quota/internal/policy"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
 	"github.com/geofffranks/polytoken-quota/internal/reconcile"
@@ -135,20 +134,6 @@ func TestSignalGateEngagesAndClaims(t *testing.T) {
 	row := gateRow(t, out.Targets[0], "gp")
 	if row.Action != GateActionDisabled || row.Axis != state.OwnershipAxisSignal || row.Signal == nil || routing.SignalFormat(*row.Signal) != "-0.72" || row.Threshold == nil || routing.SignalFormat(*row.Threshold) != "+0.00" {
 		t.Fatalf("gp gate row = %+v", row)
-	}
-	// The notice explains the committed state with the signal reason; only
-	// providers with fresh committed edits appear.
-	doc := readGateNotice(t, f.desired.Operational.NoticePath)
-	wantProviders := []notice.ProviderState{
-		{ID: "gp", Enabled: false, Reason: "signal-gated (-0.72 <= +0.00)"},
-	}
-	if len(doc.Providers) != len(wantProviders) {
-		t.Fatalf("notice providers = %+v", doc.Providers)
-	}
-	for i, wantP := range wantProviders {
-		if doc.Providers[i] != wantP {
-			t.Fatalf("notice provider %d = %+v, want %+v", i, doc.Providers[i], wantP)
-		}
 	}
 }
 
@@ -461,13 +446,6 @@ func TestSignalGatePublishesWithUnresolvableGroups(t *testing.T) {
 		if !ok || !claim.Owned {
 			t.Fatalf("gp ownership claim = %+v, want a signal claim", claim)
 		}
-		doc := readGateNotice(t, f.desired.Operational.NoticePath)
-		wantProviders := []notice.ProviderState{
-			{ID: "gp", Enabled: false, Reason: "signal-gated (-0.72 <= +0.00)"},
-		}
-		if len(doc.Providers) != len(wantProviders) || doc.Providers[0] != wantProviders[0] {
-			t.Fatalf("notice providers = %+v", doc.Providers)
-		}
 	})
 
 	t.Run("dry run stages and validates but publishes and saves nothing", func(t *testing.T) {
@@ -755,9 +733,6 @@ func TestSignalGateDryRunReportsVerdicts(t *testing.T) {
 	}
 	if len(st.EventHistory.Events) != 0 {
 		t.Fatalf("dry run recorded history: %+v", st.EventHistory.Events)
-	}
-	if _, err := os.Stat(f.desired.Operational.NoticePath); !os.IsNotExist(err) {
-		t.Fatalf("dry run published a notice: %v", err)
 	}
 	row := gateRow(t, out.Targets[0], "gp")
 	if row.Action != GateActionDisabled || row.Axis != state.OwnershipAxisSignal || row.Signal == nil || routing.SignalFormat(*row.Signal) != "-0.72" {

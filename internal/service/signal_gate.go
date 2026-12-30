@@ -66,20 +66,6 @@ func signalGateReason(g *GateReport) string {
 	return "signal-gated"
 }
 
-// gateNoticeReason renders the sanitized reason carried by a provider notice
-// for a signal-gated provider; empty for every other axis (the notice schema
-// gains a reason only where signal gating explains the committed state).
-func gateNoticeReason(g ProviderGateSummary) string {
-	if g.Axis != state.OwnershipAxisSignal || g.Signal == nil {
-		return ""
-	}
-	threshold := policy.DefaultSignalGateThreshold
-	if g.Threshold != nil {
-		threshold = *g.Threshold
-	}
-	return fmt.Sprintf("signal-gated (%s <= %s)", routing.SignalFormat(*g.Signal), routing.SignalFormat(threshold))
-}
-
 // appendSignalGateEvents records the durable signal_gated / signal_recovered
 // transitions a committed gate pass produced, derived by comparing the
 // published ownership claims against the observed ones: a signal claim
