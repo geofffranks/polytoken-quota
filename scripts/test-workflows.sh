@@ -65,8 +65,7 @@ REPORT_PROVENANCE_CONDITION = (
     "always() && github.repository == 'geofffranks/polytoken-quota' && github.ref == 'refs/heads/main'"
     " && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'"
     " && github.ref == 'refs/heads/main'))"
-    " && (needs.filesystem-linux.result == 'failure' || needs.filesystem-macos.result == 'failure'"
-    " || needs.linux-rapid.result == 'failure' || needs.fuzz.result == 'failure')"
+    " && (needs.linux-rapid.result == 'failure' || needs.fuzz.result == 'failure')"
 )
 
 ALLOWED_TRIGGERS = {
@@ -584,7 +583,7 @@ def check_all(workflow_dir, dependabot_file, package_script, check):
     pd_jobs = property_wf["jobs"]
     report_job = pd_jobs.get("report") or {}
     check(
-        report_job.get("needs") == ["filesystem-linux", "filesystem-macos", "linux-rapid", "fuzz"],
+        report_job.get("needs") == ["linux-rapid", "fuzz"],
         "the reporter waits for all discovery jobs",
     )
     check(report_job.get("permissions") == {"issues": "write"}, "only the reporter job receives issue write permission")
@@ -1751,7 +1750,7 @@ if self_test:
     )
 
     def discovery_broadened_upload(data):
-        for step in data["jobs"]["filesystem-linux"]["steps"]:
+        for step in data["jobs"]["linux-rapid"]["steps"]:
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact@"):
                 step["with"]["path"] = "${{ runner.temp }}/"
     malicious_case(

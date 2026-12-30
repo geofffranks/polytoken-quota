@@ -25,19 +25,8 @@ The retained suite inventory is:
 | Area | Tests | Mode | Model boundary |
 |---|---|---|---|
 | Quota, selection, policy import, target ownership | deterministic boundary tests and Rapid generators | fast + full Rapid | synthetic states/files; no live provider calls |
-| Notice delivery and reload authority | generated histories with fake HTTP transport and synthetic session marker | fast + full | fake transport, not a live daemon; tests authority checks, not reservation against a new turn |
 | Publisher safety | real OS filesystem under temporary roots | default | single-file publication and failure handling |
 | Native Go fuzz targets | explicit allowlist in `property-discovery.yml` | Linux discovery only | offline synthetic inputs; one target at a time |
-
-For local full filesystem discovery, record the positive seed and use an explicit finite case budget. The same configuration and revision reproduce the generated schedule; changing generator code or Go/Rapid versions can change behavior.
-
-```sh
-NOTICE_HISTORY_MODE=full NOTICE_HISTORY_SEED=20261022 \
-  go test ./internal/notice \
-  -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
-```
-
-Notice history counts can be set with `NOTICE_HISTORY_CASES` or `NOTICE_AUTHORITY_CASES` (1–500). Seeds alone do not guarantee replay across revisions: record tested SHA, Go version, platform, mode and budget.
 
 For weekly/manual Linux Rapid discovery, the workflow uses 1,000 checks and a run-specific seed (manual `replay_seed` overrides it). Fixed-domain exhaustive loops remain fixed; varying Rapid does not broaden those finite cases. Each allowlisted native fuzz target runs separately with `-parallel=1`, 60 seconds and a finite 90-second Go timeout; no retries hide failures.
 

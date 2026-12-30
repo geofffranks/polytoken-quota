@@ -13,35 +13,34 @@ Dir.mktmpdir('property-capture-') do |root|
     #!/usr/bin/env bash
     if [[ "$1" == env ]]; then echo go1.26.5; exit 0; fi
     printf '%s\n' "$@" > "$STUB_ARGS"
-    mkdir -p internal/notice/testdata/rapid
-    printf synthetic > internal/notice/testdata/rapid/replay.fail
+    mkdir -p internal/state/testdata/rapid
+    printf synthetic > internal/state/testdata/rapid/replay.fail
     exit 23
   SH
   FileUtils.chmod(0755, stub)
-  %w[filesystem-linux filesystem-macos].each do |job_name|
-    job = workflow.fetch('jobs').fetch(job_name)
-    steps = job.fetch('steps')
-    env = job.fetch('env').transform_values { |v| v.to_s.include?('${{') ? '7' : v.to_s }
-    env.merge!('PATH'=>"#{bin}:#{ENV.fetch('PATH')}", 'RUNNER_TEMP'=>File.join(root, job_name), 'STUB_ARGS'=>File.join(root, 'args'), 'GITHUB_SHA'=>'a'*40, 'GITHUB_EVENT_NAME'=>'workflow_dispatch', 'RUNNER_ARCH'=>'ARM64')
-    work = File.join(root, "work-#{job_name}")
-    FileUtils.mkdir_p(work)
-    execute = lambda do |script|
-      out, err, status = Open3.capture3(env, 'bash', '-euo', 'pipefail', '-c', script, chdir: work)
-      [status.exitstatus, out, err]
-    end
-    metadata = steps.find { |s| s['name'] == 'Write safe metadata before search' }.fetch('run')
-    raise 'metadata failed' unless execute.call(metadata)[0] == 0
-    manifest = File.read(File.join(env['RUNNER_TEMP'], 'property-artifacts/manifest.txt'))
-    command = manifest.lines.find { |l| l.start_with?('command=') }.delete_prefix('command=').strip
-    raise 'replay lost failure exit' unless execute.call(command)[0] == 23
-    args = File.readlines(env['STUB_ARGS'], chomp: true)
-    raise 'replay regex split into pipelines' unless args[args.index('-run') + 1] == 'Generated|History|ReloadAuthority'
-    search = steps.find { |s| s['id'] == 'histories' }.fetch('run')
-    raise 'search lost failure exit' unless execute.call(search)[0] == 23
-    capture = steps.find { |s| s['name'] == 'Capture allowlisted failure inputs' }
-    raise 'capture not failure conditional' unless capture['if'] == 'failure()'
-    raise 'capture failed' unless execute.call(capture.fetch('run'))[0] == 0
-    raise 'synthetic failure not captured' unless Dir.glob(File.join(env['RUNNER_TEMP'], 'property-artifacts/failures/**/*.fail')).length == 1
+  job_name = 'linux-rapid'
+  job = workflow.fetch('jobs').fetch(job_name)
+  steps = job.fetch('steps')
+  env = job.fetch('env').transform_values { |v| v.to_s.include?('${{') ? '7' : v.to_s }
+  env.merge!('PATH'=>"#{bin}:#{ENV.fetch('PATH')}", 'RUNNER_TEMP'=>File.join(root, job_name), 'STUB_ARGS'=>File.join(root, 'args'), 'GITHUB_SHA'=>'a'*40, 'GITHUB_EVENT_NAME'=>'workflow_dispatch', 'RUNNER_ARCH'=>'ARM64')
+  work = File.join(root, "work-#{job_name}")
+  FileUtils.mkdir_p(work)
+  execute = lambda do |script|
+    out, err, status = Open3.capture3(env, 'bash', '-euo', 'pipefail', '-c', script, chdir: work)
+    [status.exitstatus, out, err]
   end
+  metadata = steps.find { |s| s['name'] == 'Write safe metadata before search' }.fetch('run')
+  raise 'metadata failed' unless execute.call(metadata)[0] == 0
+  manifest = File.read(File.join(env['RUNNER_TEMP'], 'property-artifacts/manifest.txt'))
+  command = manifest.lines.find { |l| l.start_with?('command=') }.delete_prefix('command=').strip
+  raise 'replay lost failure exit' unless execute.call(command)[0] == 23
+  args = File.readlines(env['STUB_ARGS'], chomp: true)
+  raise 'replay lost the Rapid discovery command' unless args[0] == 'test' && args.include?('./internal/state') && args.include?('-timeout=15m')
+  search = steps.find { |s| s['id'] == 'rapid' }.fetch('run')
+  raise 'search lost failure exit' unless execute.call(search)[0] == 23
+  capture = steps.find { |s| s['name'] == 'Capture allowlisted Rapid failures' }
+  raise 'capture not failure conditional' unless capture['if'] == 'failure()'
+  raise 'capture failed' unless execute.call(capture.fetch('run'))[0] == 0
+  raise 'synthetic failure not captured' unless Dir.glob(File.join(env['RUNNER_TEMP'], 'property-artifacts/failures/**/*.fail')).length == 1
 end
 puts 'property replay/capture fixtures passed'

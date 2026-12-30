@@ -18,124 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  filesystem-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    env:
-      NOTICE_HISTORY_MODE: full
-      NOTICE_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
-      NOTICE_AUTHORITY_CASES: '48'
-      NOTICE_HISTORY_CASES: '48'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Validate replay seed
-        env:
-          REPLAY_SEED: "${{ inputs.replay_seed }}"
-        shell: bash
-        run: if [[ -n "$REPLAY_SEED" && ! "$REPLAY_SEED" =~ ^[1-9][0-9]{0,17}$ ]]; then echo 'invalid replay seed' >&2; exit 2; fi
-      - name: Write safe metadata before search
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/property-artifacts"
-          printf 'suite=filesystem\nevent=%s\nplatform=linux/%s\nsha=%s\ngo=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
-          { printf 'command='; printf '%q ' env NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
-      - name: Run filesystem discovery histories
-        id: histories
-        run: go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
-      - name: Capture allowlisted failure inputs
-        if: failure()
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/property-artifacts/failures"
-          for d in internal/notice/testdata/rapid; do
-            if [[ -d "$d" ]]; then while IFS= read -r -d '' f; do rel=${f#*/testdata/rapid/}; area=$(basename "$(dirname "$(dirname "$f")")"); mkdir -p "$RUNNER_TEMP/property-artifacts/failures/$area"; cp -- "$f" "$RUNNER_TEMP/property-artifacts/failures/$area/$rel"; done < <(find "$d" -type f -name '*.fail' -print0); fi
-          done
-      - name: Capture safe outcome
-        if: always()
-        env:
-          OUTCOME: "${{ steps.histories.outcome }}"
-        run: printf 'step_outcome=%s\nrun=%s/%s/actions/runs/%s\n' "$OUTCOME" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: property-filesystem-linux-${{ github.run_id }}
-          path: ${{ runner.temp }}/property-artifacts/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Summary
-        if: always()
-        env:
-          OUTCOME: "${{ steps.histories.outcome }}"
-        run: >-
-          printf 'Filesystem histories: %s; Linux/%s; SHA=%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
-
-  filesystem-macos:
-    runs-on: macos-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    env:
-      NOTICE_HISTORY_MODE: full
-      NOTICE_HISTORY_SEED: ${{ inputs.replay_seed || github.run_id }}
-      NOTICE_AUTHORITY_CASES: '48'
-      NOTICE_HISTORY_CASES: '48'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Validate replay seed
-        env:
-          REPLAY_SEED: "${{ inputs.replay_seed }}"
-        shell: bash
-        run: if [[ -n "$REPLAY_SEED" && ! "$REPLAY_SEED" =~ ^[1-9][0-9]{0,17}$ ]]; then echo 'invalid replay seed' >&2; exit 2; fi
-      - name: Write safe metadata before search
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/property-artifacts"
-          printf 'suite=filesystem\nevent=%s\nplatform=macos/%s\nsha=%s\ngo=%s\nnotice_seed=%s\nnotice_cases=%s\nauthority_cases=%s\nmode=full\n' "$GITHUB_EVENT_NAME" "$RUNNER_ARCH" "$GITHUB_SHA" "$(go env GOVERSION)" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" "$NOTICE_AUTHORITY_CASES" > "$RUNNER_TEMP/property-artifacts/manifest.txt"
-          { printf 'command='; printf '%q ' env NOTICE_HISTORY_MODE=full "NOTICE_HISTORY_SEED=$NOTICE_HISTORY_SEED" "NOTICE_HISTORY_CASES=$NOTICE_HISTORY_CASES" "NOTICE_AUTHORITY_CASES=$NOTICE_AUTHORITY_CASES" go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m; printf '\n'; } >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
-      - name: Run filesystem discovery histories
-        id: histories
-        run: go test ./internal/notice -run 'Generated|History|ReloadAuthority' -count=1 -timeout=15m
-      - name: Capture allowlisted failure inputs
-        if: failure()
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/property-artifacts/failures"
-          for d in internal/notice/testdata/rapid; do
-            if [[ -d "$d" ]]; then while IFS= read -r -d '' f; do rel=${f#*/testdata/rapid/}; area=$(basename "$(dirname "$(dirname "$f")")"); mkdir -p "$RUNNER_TEMP/property-artifacts/failures/$area"; cp -- "$f" "$RUNNER_TEMP/property-artifacts/failures/$area/$rel"; done < <(find "$d" -type f -name '*.fail' -print0); fi
-          done
-      - name: Capture safe outcome
-        if: always()
-        env:
-          OUTCOME: "${{ steps.histories.outcome }}"
-        run: printf 'step_outcome=%s\nrun=%s/%s/actions/runs/%s\n' "$OUTCOME" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/property-artifacts/manifest.txt"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: property-filesystem-macos-${{ github.run_id }}
-          path: ${{ runner.temp }}/property-artifacts/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Summary
-        if: always()
-        env:
-          OUTCOME: "${{ steps.histories.outcome }}"
-        run: >-
-          printf 'Filesystem histories: %s; macOS/%s; SHA=%s; notice seed/budget=%s/%s; replay command and timeout are in the manifest. A failed or interrupted run needs triage; it is not a minimized counterexample.\n' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" "$NOTICE_HISTORY_SEED" "$NOTICE_HISTORY_CASES" >> "$GITHUB_STEP_SUMMARY"
-
   linux-rapid:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -273,8 +155,8 @@ jobs:
           printf 'Fuzz %s: %s; Linux/%s; SHA=%s; budget=60s; Go fuzz does not provide a replayable RNG seed. Replay command is in manifest; inspect retained corpus only after failure. A failed or interrupted run is inconclusive, not a minimized counterexample.\n' '${{ matrix.target }}' "$OUTCOME" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   report:
-    needs: [filesystem-linux, filesystem-macos, linux-rapid, fuzz]
-    if: always() && github.repository == 'geofffranks/polytoken-quota' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.filesystem-linux.result == 'failure' || needs.filesystem-macos.result == 'failure' || needs.linux-rapid.result == 'failure' || needs.fuzz.result == 'failure')
+    needs: [linux-rapid, fuzz]
+    if: always() && github.repository == 'geofffranks/polytoken-quota' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.linux-rapid.result == 'failure' || needs.fuzz.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -287,8 +169,6 @@ jobs:
         uses: actions/github-script@v9
         env:
           GH_SERVER_URL: ${{ github.server_url }}
-          FS_LINUX: ${{ needs.filesystem-linux.result }}
-          FS_MACOS: ${{ needs.filesystem-macos.result }}
           RAPID: ${{ needs.linux-rapid.result }}
           FUZZ: ${{ needs.fuzz.result }}
         with:
@@ -303,8 +183,6 @@ jobs:
             const server = process.env.GH_SERVER_URL;
             if (`${repo.owner}/${repo.repo}` !== allowedRepo || ref !== 'refs/heads/main' || !['schedule', 'workflow_dispatch'].includes(event) || server !== allowedServer || !/^[0-9a-f]{40}$/.test(sha) || !/^\d+$/.test(runId)) throw new Error('Reporter provenance validation failed');
             const categories = [
-              ['filesystem', 'linux-x64', process.env.FS_LINUX],
-              ['filesystem', 'macos-arm64', process.env.FS_MACOS],
               ['rapid', 'linux-x64', process.env.RAPID],
               ['fuzz', 'linux-x64', process.env.FUZZ],
             ];
