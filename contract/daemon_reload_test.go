@@ -10,6 +10,7 @@ package contract
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,9 @@ type daemonSpawn struct {
 	port      int
 	pid       int
 	token     string
+	// credPath is the session's own credential file path as reported by the
+	// fixture startup artifact; discovery validation compares against it.
+	credPath string
 }
 
 // requireDaemonCapabilities fails fast when the pinned binary lacks the
@@ -128,6 +132,7 @@ func spawnDaemon(t *testing.T, work string) *daemonSpawn {
 		if b, rerr := os.ReadFile(startupPath); rerr == nil && json.Unmarshal(b, &startup) == nil {
 			if startup.State == "ready" && startup.PID > 0 && startup.Port > 0 && startup.CredentialURL != "" {
 				sp.pid, sp.port = startup.PID, startup.Port
+				sp.credPath = startup.CredentialURL
 				var cred struct {
 					Token string `json:"token"`
 				}
@@ -216,13 +221,128 @@ func TestDaemonSpawnFailureFailsFast(t *testing.T) {
 	}
 }
 
+// contractRunner is the test-only CommandRunner for the real-daemon
+// contract: every subprocess runs under the isolated environment and the
+// fixture working directory, and the discovery document is validated against
+// the sole fixture session BEFORE the executor can read credentials or send
+// any request.
+type contractRunner struct {
+	t              *testing.T
+	bin            string
+	flexBin        string
+	work           string
+	sp             *daemonSpawn
+	flexCalls      int
+	discoveryCalls int
+}
+
+func (r *contractRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	r.t.Helper()
+	switch name {
+	case r.flexBin:
+		r.flexCalls++
+		return r.runIsolated(ctx, name, args...)
+	case r.bin:
+		r.discoveryCalls++
+		// The discovery command must target the fixture registry.
+		if !strings.Contains(strings.Join(args, " "), "--sessions-dir "+r.sp.sessions) {
+			r.t.Fatalf("discovery args %v do not target the fixture registry %s", args, r.sp.sessions)
+		}
+		out, err := r.runIsolated(ctx, name, args...)
+		if err != nil {
+			return nil, err
+		}
+		r.validateDiscovery(out)
+		return out, nil
+	default:
+		r.t.Fatalf("unexpected subprocess %q %v", name, args)
+		return nil, fmt.Errorf("contract runner: unexpected command")
+	}
+}
+
+// runIsolated runs one contract subprocess under the isolated environment and
+// the fixture working directory, with a finite pipe-wait bound.
+func (r *contractRunner) runIsolated(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = filepath.Join(r.work, "proj")
+	cmd.Env = isolateEnv(r.t, r.work)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("contract runner: command failed")
+	}
+	return out, nil
+}
+
+// validateDiscovery enforces the fixture identity before any credential read
+// or reload request: exactly one record, and it is the fixture session with
+// the fixture port and the fixture credential path inside the session tree.
+func (r *contractRunner) validateDiscovery(out []byte) {
+	r.t.Helper()
+	var records []struct {
+		SessionID      string `json:"session_id"`
+		Port           int    `json:"port"`
+		CredentialFile string `json:"credential_file_path"`
+	}
+	if err := json.Unmarshal(out, &records); err != nil {
+		r.t.Fatalf("discovery document is not a JSON array: %v", err)
+	}
+	if len(records) != 1 {
+		r.t.Fatalf("discovery returned %d records, want exactly the fixture session", len(records))
+	}
+	rec := records[0]
+	if rec.SessionID != r.sp.sessionID {
+		r.t.Fatalf("discovery session_id = %q, want the fixture session %q", rec.SessionID, r.sp.sessionID)
+	}
+	if rec.Port != r.sp.port {
+		r.t.Fatalf("discovery port = %d, want the fixture port %d", rec.Port, r.sp.port)
+	}
+	if rec.CredentialFile != r.sp.credPath {
+		r.t.Fatalf("discovery credential_file_path = %q, want the fixture credential %q", rec.CredentialFile, r.sp.credPath)
+	}
+	sessionRoot := filepath.Join(filepath.Dir(r.sp.sessions), "sessions-v1", r.sp.sessionID)
+	if !strings.HasPrefix(rec.CredentialFile, sessionRoot+string(os.PathSeparator)) {
+		r.t.Fatalf("fixture credential %q is outside the fixture session tree %q", rec.CredentialFile, sessionRoot)
+	}
+}
+
+// guardedTransport counts every reload request and refuses any request that
+// does not target the fixture daemon's own loopback port with the fixture
+// credential. It proves the request count and per-session isolation without
+// trusting the summary alone.
+type guardedTransport struct {
+	port       int
+	token      string
+	requests   int
+	violations int
+}
+
+func (g *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	g.requests++
+	target := fmt.Sprintf("127.0.0.1:%d", g.port)
+	if req.Method != http.MethodPost || req.URL.Host != target || req.URL.Path != "/reload" {
+		g.violations++
+		return nil, errors.New("guarded transport: request outside the fixture daemon")
+	}
+	if req.Header.Get("Authorization") != "Bearer "+g.token {
+		g.violations++
+		return nil, errors.New("guarded transport: request without the fixture credential")
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
 // TestReloadExecutorReloadsRealDaemon proves the production reload executor
-// against a real throwaway daemon: discovery through the isolated fixture
-// registry finds exactly the fixture session, the injected prepare-flex-config
-// stand-in runs exactly once, and the executor performs exactly one
-// authenticated POST /reload that the daemon accepts (200, sync or queued).
-// The daemon is terminated on every exit path by spawnDaemon's cleanup; the
-// host registry and host flex tooling are never touched.
+// against a real throwaway daemon: discovery runs under the isolated
+// environment and targets the fixture registry, the discovery document is
+// validated against the sole fixture session before any credential read or
+// request, the injected prepare-flex-config stand-in runs exactly once, and a
+// guarded transport proves exactly one authenticated POST /reload that the
+// daemon accepts (200, sync or queued). The daemon is terminated on every
+// exit path by spawnDaemon's cleanup; the host registry and host flex
+// tooling are never touched.
 func TestReloadExecutorReloadsRealDaemon(t *testing.T) {
 	bin := polytokenBin(t)
 	if bin == "" {
@@ -237,14 +357,16 @@ func TestReloadExecutorReloadsRealDaemon(t *testing.T) {
 	}
 
 	// Inject a controlled prepare-flex-config stand-in: LookPath resolves the
-	// tool to a recording script, never to host PATH tooling.
-	flexLog := filepath.Join(work, "flex.log")
+	// tool to a test-owned script, never to host PATH tooling, and the
+	// contract runner executes it under the isolated environment.
 	flexBin := filepath.Join(work, "prepare-flex-config")
-	script := "#!/usr/bin/env bash\nprintf ran >> " + flexLog + "\n"
+	script := "#!/usr/bin/env bash\nexit 0\n"
 	if err := os.WriteFile(flexBin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
+	runner := &contractRunner{t: t, bin: bin, flexBin: flexBin, work: work, sp: sp}
+	guard := &guardedTransport{port: sp.port, token: sp.token}
 	executor := reload.Executor{
 		Binary:      bin,
 		SessionsDir: sp.sessions,
@@ -254,16 +376,30 @@ func TestReloadExecutorReloadsRealDaemon(t *testing.T) {
 			}
 			return "", exec.ErrNotFound
 		},
+		Run:        runner,
+		HTTPClient: guardedClient(guard),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	summary := executor.ReloadAfterEnabledChange(ctx)
 
+	// The fixture-identity gate ran inside the runner before the executor
+	// could read credentials or send requests; the guard now proves the
+	// request side.
+	if runner.discoveryCalls != 1 {
+		t.Fatalf("discovery invocations = %d, want 1", runner.discoveryCalls)
+	}
+	if runner.flexCalls != 1 {
+		t.Fatalf("flex invocations = %d, want exactly one", runner.flexCalls)
+	}
+	if guard.violations != 0 {
+		t.Fatalf("guarded transport refused %d request(s) outside the fixture daemon", guard.violations)
+	}
+	if guard.requests != 1 {
+		t.Fatalf("guarded transport saw %d request(s), want exactly one authenticated POST /reload", guard.requests)
+	}
 	if summary.FlexPrep != reload.FlexRan || summary.FlexReason != "" {
 		t.Fatalf("flex prep = %s/%q, want ran", summary.FlexPrep, summary.FlexReason)
-	}
-	if data, err := os.ReadFile(flexLog); err != nil || string(data) != "ran" {
-		t.Fatalf("flex stand-in log = %q (err %v), want exactly one run", data, err)
 	}
 	if summary.Discovery != reload.DiscoveryOK {
 		t.Fatalf("discovery = %s/%q, want ok", summary.Discovery, summary.DiscoveryReason)
@@ -285,19 +421,29 @@ func TestReloadExecutorReloadsRealDaemon(t *testing.T) {
 	}
 }
 
+// guardedClient builds the reload client under test: the guarded transport
+// with the production timeout and the production never-follow-redirects
+// policy.
+func guardedClient(guard *guardedTransport) *http.Client {
+	return &http.Client{
+		Timeout:   reload.ReloadRequestTimeout,
+		Transport: guard,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // TestReloadExecutorQueuedAndConflictWithControlledResponders proves the
 // queued-accepted and conflict-surfaced legs against controlled responders:
 // a 200 with queued:true counts as accepted, a 409 turn_in_flight is surfaced
 // with its fixed reason code without skipping the other session, and a flex
 // failure is surfaced without skipping reload. Discovery is a controlled
 // stand-in binary, so the fixture registry and both responders are synthetic;
-// the host registry and host flex tooling are never touched.
+// the host registry and host flex tooling are never touched. This test is
+// fully synthetic and runs without the opt-in contract binary: it is the
+// safe isolated contract leg of this suite.
 func TestReloadExecutorQueuedAndConflictWithControlledResponders(t *testing.T) {
-	bin := polytokenBin(t)
-	if bin == "" {
-		t.Skip("POLYTOKEN_CONTRACT_BIN / POLYTOKEN_BIN not set; opt-in suite")
-	}
-
 	work := t.TempDir()
 	queuedHits, conflictHits := 0, 0
 	var queuedAuth, conflictAuth string
