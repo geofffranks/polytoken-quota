@@ -327,9 +327,7 @@ func (e Executor) discover(ctx context.Context) ([]json.RawMessage, DiscoverySta
 		}
 		return nil, DiscoveryCommandFailed, ReasonDiscoveryCommandFailed
 	}
-	// A JSON null document decodes into a nil slice exactly like an empty
-	// array would, so the literal is checked directly: null is a
-	// faulty-binary discovery failure, never a silent skip of every session.
+	// Reject null rather than silently treating it as an empty session list.
 	if string(bytes.TrimSpace(out)) == "null" {
 		return nil, DiscoveryCommandFailed, ReasonDiscoveryCommandFailed
 	}
