@@ -129,6 +129,54 @@ func TestRoutingResetDispatch(t *testing.T) {
 	})
 }
 
+// TestRoutingToggleSuccessReportDependsOnPending pins the LAP-414 acceptance
+// correction for the routing toggle success report. A toggle that leaves a
+// target pending — which only the legacy chain-manage path produces — is not a
+// committed success and must not be reported as one, even though the state was
+// saved. A committed provider toggle whose only follow-through problem is a
+// session-reload failure is still a committed success and is still reported,
+// with the reload failure carried by exit code 2. (The retention leg is also
+// exercised end-to-end by TestRoutingToggleSurfacesReloadReport; this test
+// pins the PendingCount discriminator that separates the two outcomes.)
+func TestRoutingToggleSuccessReportDependsOnPending(t *testing.T) {
+	t.Run("pending target suppresses the success report", func(t *testing.T) {
+		spy := &outcomeSpy{outcome: service.Outcome{
+			Accepted: true,
+			Revision: 4,
+			Targets: []service.TargetOutcome{{
+				TargetID: "global",
+				Pending: &state.ApplyFailure{
+					Stage: "config_validate", Summary: "invalid model", Remediation: "inspect config",
+				},
+			}},
+		}}
+		var stdout bytes.Buffer
+		code := Run(context.Background(), []string{"routing", "disable", "gp"}, strings.NewReader(""), &stdout, io.Discard, Dependencies{Mutator: spy})
+		if code != ExitPending {
+			t.Fatalf("exit=%d want %d", code, ExitPending)
+		}
+		if strings.Contains(stdout.String(), "routing disabled") {
+			t.Fatalf("a pending target must not be reported as a committed success: %q", stdout.String())
+		}
+	})
+	t.Run("reload failure retains the success report", func(t *testing.T) {
+		spy := &outcomeSpy{outcome: service.Outcome{
+			Accepted: true,
+			Revision: 4,
+			Problem:  true,
+			Reload:   reloadSummaryForTest(true),
+		}}
+		var stdout bytes.Buffer
+		code := Run(context.Background(), []string{"routing", "enable", "gp"}, strings.NewReader(""), &stdout, io.Discard, Dependencies{Mutator: spy})
+		if code != ExitPending {
+			t.Fatalf("exit=%d want %d", code, ExitPending)
+		}
+		if !strings.Contains(stdout.String(), "routing enabled") {
+			t.Fatalf("a committed toggle with a reload failure must still be reported: %q", stdout.String())
+		}
+	})
+}
+
 // --- top-level check command tests ---
 
 // TestCheckDispatch verifies check (promoted to top-level) parses flags, calls

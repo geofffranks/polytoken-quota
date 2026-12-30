@@ -435,14 +435,16 @@ func guardedClient(guard *guardedTransport) *http.Client {
 }
 
 // TestReloadExecutorQueuedAndConflictWithControlledResponders proves the
-// queued-accepted and conflict-surfaced legs against controlled responders:
-// a 200 with queued:true counts as accepted, a 409 turn_in_flight is surfaced
-// with its fixed reason code without skipping the other session, and a flex
-// failure is surfaced without skipping reload. Discovery is a controlled
-// stand-in binary, so the fixture registry and both responders are synthetic;
-// the host registry and host flex tooling are never touched. This test is
-// fully synthetic and runs without the opt-in contract binary: it is the
-// safe isolated contract leg of this suite.
+// queued-accepted and conflict-surfaced legs against controlled responders.
+// The conflict session is discovered FIRST, ahead of the healthy queued
+// session, so the assertions prove a surfaced conflict does not skip the
+// session after it: a 409 turn_in_flight is surfaced with its fixed reason
+// code, and the queued session still receives its own request and counts as
+// accepted. A flex failure is surfaced without skipping reload. Discovery is
+// a controlled stand-in binary, so the fixture registry and both responders
+// are synthetic; the host registry and host flex tooling are never touched.
+// This test is fully synthetic and runs without the opt-in contract binary:
+// it is the safe isolated contract leg of this suite.
 func TestReloadExecutorQueuedAndConflictWithControlledResponders(t *testing.T) {
 	work := t.TempDir()
 	queuedHits, conflictHits := 0, 0
@@ -474,8 +476,11 @@ func TestReloadExecutorQueuedAndConflictWithControlledResponders(t *testing.T) {
 
 	// Controlled discovery stand-in: emits the canned fixture registry.
 	discovery := filepath.Join(work, "polytoken-fake")
-	doc := fmt.Sprintf(`[{"session_id":"sess-queued","port":%d,"credential_file_path":%q},{"session_id":"sess-conflict","port":%d,"credential_file_path":%q}]`,
-		serverPort(t, queued), queuedCred, serverPort(t, conflict), conflictCred)
+	// The conflict record is listed first so the executor reaches the failing
+	// session before the healthy queued one: a surfaced conflict must not skip
+	// the session that follows it.
+	doc := fmt.Sprintf(`[{"session_id":"sess-conflict","port":%d,"credential_file_path":%q},{"session_id":"sess-queued","port":%d,"credential_file_path":%q}]`,
+		serverPort(t, conflict), conflictCred, serverPort(t, queued), queuedCred)
 	if err := os.WriteFile(discovery, []byte("#!/usr/bin/env bash\ncat <<'JSON'\n"+doc+"\nJSON\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -508,20 +513,22 @@ func TestReloadExecutorQueuedAndConflictWithControlledResponders(t *testing.T) {
 	if len(summary.Sessions) != 2 {
 		t.Fatalf("sessions = %+v, want two results", summary.Sessions)
 	}
-	if summary.Sessions[0].SessionID != "sess-queued" || summary.Sessions[0].Status != reload.SessionQueued {
-		t.Fatalf("queued session = %+v, want queued (accepted)", summary.Sessions[0])
+	if summary.Sessions[0].SessionID != "sess-conflict" || summary.Sessions[0].Status != reload.SessionFailed || summary.Sessions[0].Reason != reload.ReasonHTTP409TurnInFlight {
+		t.Fatalf("conflict session = %+v, want failed/http_409_turn_in_flight", summary.Sessions[0])
 	}
-	if summary.Sessions[1].SessionID != "sess-conflict" || summary.Sessions[1].Status != reload.SessionFailed || summary.Sessions[1].Reason != reload.ReasonHTTP409TurnInFlight {
-		t.Fatalf("conflict session = %+v, want failed/http_409_turn_in_flight", summary.Sessions[1])
+	if summary.Sessions[1].SessionID != "sess-queued" || summary.Sessions[1].Status != reload.SessionQueued {
+		t.Fatalf("queued session = %+v, want queued (accepted) even after the preceding conflict failure", summary.Sessions[1])
 	}
 	if !summary.HasFailures() {
 		t.Fatal("the surfaced conflict must make the summary a failure")
 	}
-	if queuedHits != 1 || conflictHits != 1 {
-		t.Fatalf("responder hits queued=%d conflict=%d, want 1/1", queuedHits, conflictHits)
+	// Both requests must land: the conflict is served first and the healthy
+	// queued session is still reached afterward, each with its own credential.
+	if conflictHits != 1 || queuedHits != 1 {
+		t.Fatalf("responder hits conflict=%d queued=%d, want 1/1", conflictHits, queuedHits)
 	}
-	if queuedAuth != "Bearer tok-queued" || conflictAuth != "Bearer tok-conflict" {
-		t.Fatalf("bearer headers = %q/%q, want each session's own credential", queuedAuth, conflictAuth)
+	if conflictAuth != "Bearer tok-conflict" || queuedAuth != "Bearer tok-queued" {
+		t.Fatalf("bearer headers = %q/%q, want each session's own credential", conflictAuth, queuedAuth)
 	}
 }
 

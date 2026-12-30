@@ -77,9 +77,12 @@ func runRoutingMutate(ctx context.Context, args []string, deps Dependencies, ena
 		fmt.Fprintln(stderr, validate.DefaultSanitize([]byte(out.Error.Error())))
 	}
 	code := MutationExitCode(out)
-	if out.Accepted {
-		// The toggle itself committed; a reload failure exits 2 but never
-		// un-reports the committed edit.
+	if out.Accepted && out.PendingCount() == 0 {
+		// The toggle committed and left no target pending, so it is reported
+		// as a success. A reload failure exits 2 but never un-reports the
+		// committed edit. A pending target — which only the legacy
+		// chain-manage path can produce — is not a committed success, so the
+		// success line is suppressed and the exit code alone carries it.
 		if enabled {
 			fmt.Fprintln(stdout, "routing enabled")
 		} else {
