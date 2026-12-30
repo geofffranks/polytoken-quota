@@ -18,6 +18,7 @@ import (
 
 	"github.com/geofffranks/polytoken-quota/internal/doctor"
 	"github.com/geofffranks/polytoken-quota/internal/quota"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	"github.com/geofffranks/polytoken-quota/internal/routing"
 	"github.com/geofffranks/polytoken-quota/internal/service"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
@@ -303,34 +304,68 @@ func writeMutationText(w io.Writer, o service.Outcome, label string, s styler) {
 	}
 	fmt.Fprintf(w, "%s: %s revision=%d\n", label, s.green("accepted"), o.Revision)
 	gates := mutationGateRows(o)
-	if label != "check" || (len(o.ProviderAttempts) == 0 && len(gates) == 0) {
-		return
-	}
-	if len(o.ProviderAttempts) > 0 {
-		fmt.Fprintln(w)
-		rows := [][]tableCell{{
-			{text: "mapping", style: s.dim},
-			{text: "status", style: s.dim},
-			{text: "error", style: s.dim},
-		}}
-		for _, attempt := range o.ProviderAttempts {
-			statusStyle := s.green
-			if attempt.Status != "fresh" && attempt.Status != "partial" {
-				statusStyle = s.red
+	if label == "check" && (len(o.ProviderAttempts) > 0 || len(gates) > 0) {
+		if len(o.ProviderAttempts) > 0 {
+			fmt.Fprintln(w)
+			rows := [][]tableCell{{
+				{text: "mapping", style: s.dim},
+				{text: "status", style: s.dim},
+				{text: "error", style: s.dim},
+			}}
+			for _, attempt := range o.ProviderAttempts {
+				statusStyle := s.green
+				if attempt.Status != "fresh" && attempt.Status != "partial" {
+					statusStyle = s.red
+				}
+				rows = append(rows, []tableCell{
+					{text: attempt.MappingID},
+					{text: attempt.Status, style: statusStyle},
+					{text: attempt.Error},
+				})
 			}
-			rows = append(rows, []tableCell{
-				{text: attempt.MappingID},
-				{text: attempt.Status, style: statusStyle},
-				{text: attempt.Error},
-			})
+			writeTable(w, rows)
 		}
-		writeTable(w, rows)
+		// Provider-only gate summaries render after the attempt table: what the
+		// pass did (or deliberately did not do) per provider. They appear only
+		// when a pass ran the provider gate (check --reconcile).
+		for _, line := range gates {
+			fmt.Fprintln(w, line)
+		}
 	}
-	// Provider-only gate summaries render after the attempt table: what the
-	// pass did (or deliberately did not do) per provider. They appear only
-	// when a pass ran the provider gate (check --reconcile).
-	for _, line := range gates {
-		fmt.Fprintln(w, line)
+	// The post-commit reload report renders last: best-effort follow-through
+	// after a committed provider enabled change.
+	if o.Reload != nil {
+		writeReloadReport(w, *o.Reload)
+	}
+}
+
+// writeReloadReport renders the compact post-commit reload report: the
+// flex-prep status, the discovery status, then one line per session result.
+// Every reason is a fixed code; session ids are the local registry's own
+// identifiers and are sanitized as any other operator-visible string.
+func writeReloadReport(w io.Writer, summary reload.ReloadSummary) {
+	fmt.Fprintln(w)
+	line := fmt.Sprintf("session reload: flex-prep=%s", summary.FlexPrep)
+	if summary.FlexReason != "" {
+		line += " (" + summary.FlexReason + ")"
+	}
+	line += fmt.Sprintf(", discovery=%s", summary.Discovery)
+	if summary.DiscoveryReason != "" {
+		line += " (" + summary.DiscoveryReason + ")"
+	}
+	fmt.Fprintln(w, line)
+	for _, session := range summary.Sessions {
+		status := string(session.Status)
+		if session.Status == reload.SessionFailed {
+			status = "failed: " + session.Reason
+		}
+		if session.SessionID == "" {
+			// A malformed discovery record carries no usable id.
+			fmt.Fprintf(w, "session: %s\n", status)
+			continue
+		}
+		fmt.Fprintf(w, "session %s: %s\n",
+			validate.DefaultSanitize([]byte(session.SessionID)), status)
 	}
 }
 

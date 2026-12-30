@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/geofffranks/polytoken-quota/internal/doctor"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	sanitizepkg "github.com/geofffranks/polytoken-quota/internal/sanitize"
 	"github.com/geofffranks/polytoken-quota/internal/selection"
 	"github.com/geofffranks/polytoken-quota/internal/service"
@@ -285,14 +286,35 @@ type targetJSON struct {
 
 // mutationJSON is the normative top-level check/mutation shape:
 //
-//	{"accepted":true,"revision":2,"problem":false,"attempts":[],"targets":[],"error":"optional"}
+//	{"accepted":true,"revision":2,"problem":false,"attempts":[],"targets":[],"reload":{...},"error":"optional"}
 type mutationJSON struct {
 	Accepted bool          `json:"accepted"`
 	Revision uint64        `json:"revision"`
 	Problem  bool          `json:"problem"`
 	Attempts []attemptJSON `json:"attempts"`
 	Targets  []targetJSON  `json:"targets"`
-	Error    string        `json:"error,omitempty"`
+	// Reload is the optional post-commit session reload summary; omitted
+	// when no reload ran.
+	Reload *reloadJSON `json:"reload,omitempty"`
+	Error  string      `json:"error,omitempty"`
+}
+
+// reloadSessionJSON is one session result in the mutation reload section.
+type reloadSessionJSON struct {
+	SessionID string `json:"session_id,omitempty"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// reloadJSON is the post-commit session reload summary in the mutation
+// envelope: flex-prep status, discovery status, and one entry per session.
+type reloadJSON struct {
+	FlexPrep        string              `json:"flex_prep"`
+	FlexReason      string              `json:"flex_reason,omitempty"`
+	Discovery       string              `json:"discovery"`
+	DiscoveryReason string              `json:"discovery_reason,omitempty"`
+	Discovered      int                 `json:"discovered"`
+	Sessions        []reloadSessionJSON `json:"sessions"`
 }
 
 func mutationEnvelope(o service.Outcome) mutationJSON {
@@ -315,6 +337,30 @@ func mutationEnvelope(o service.Outcome) mutationJSON {
 	}
 	if out.Targets == nil {
 		out.Targets = []targetJSON{}
+	}
+	if o.Reload != nil {
+		out.Reload = reloadDTO(*o.Reload)
+	}
+	return out
+}
+
+// reloadDTO maps the reload summary into the envelope shape. Every reason is
+// already a fixed code; the sessions array is always present, never null.
+func reloadDTO(summary reload.ReloadSummary) *reloadJSON {
+	out := &reloadJSON{
+		FlexPrep:        string(summary.FlexPrep),
+		FlexReason:      summary.FlexReason,
+		Discovery:       string(summary.Discovery),
+		DiscoveryReason: summary.DiscoveryReason,
+		Discovered:      summary.Discovered,
+		Sessions:        []reloadSessionJSON{},
+	}
+	for _, s := range summary.Sessions {
+		out.Sessions = append(out.Sessions, reloadSessionJSON{
+			SessionID: s.SessionID,
+			Status:    string(s.Status),
+			Reason:    s.Reason,
+		})
 	}
 	return out
 }

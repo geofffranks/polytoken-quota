@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/geofffranks/polytoken-quota/internal/doctor"
+	"github.com/geofffranks/polytoken-quota/internal/reload"
 	"github.com/geofffranks/polytoken-quota/internal/service"
 	"github.com/geofffranks/polytoken-quota/internal/state"
 	"github.com/geofffranks/polytoken-quota/internal/validate"
@@ -27,22 +28,23 @@ var _ Mutator = (*service.Coordinator)(nil)
 // depsSpy is a test double that records Mutator/Diagnoser/SnapshotBuilder
 // invocations. It satisfies all three interfaces.
 type depsSpy struct {
-	Mutations           int
-	InitForce           bool
-	InitCalled          bool
-	ReconcileDryRun     bool
-	ReconcileKeepStag   bool
-	ReconcileCalled     bool
-	DisableProvider     string
-	EnableProvider      string
-	ResetCalled         bool
-	QuotaCheckProvider  string
-	QuotaCheckReconcile bool
-	QuotaCheckOutcome   service.Outcome
-	QuotaCheckSet       bool
-	StatusReportValue   service.MergedStatusReport
-	DoctorReportValue   doctor.Report
-	SnapshotValue       service.DiagnosticSnapshot
+	Mutations                int
+	InitForce                bool
+	InitCalled               bool
+	ReconcileDryRun          bool
+	ReconcileKeepStag        bool
+	ReconcileCalled          bool
+	DisableProvider          string
+	EnableProvider           string
+	ResetCalled              bool
+	QuotaCheckProvider       string
+	QuotaCheckReconcile      bool
+	QuotaCheckReloadSessions bool
+	QuotaCheckOutcome        service.Outcome
+	QuotaCheckSet            bool
+	StatusReportValue        service.MergedStatusReport
+	DoctorReportValue        doctor.Report
+	SnapshotValue            service.DiagnosticSnapshot
 }
 
 func newDepsSpy() *depsSpy { return &depsSpy{} }
@@ -89,10 +91,11 @@ func (s *depsSpy) Reset(context.Context) service.Outcome {
 	return service.Outcome{Accepted: true}
 }
 
-func (s *depsSpy) QuotaCheck(_ context.Context, provider string, reconcile, _ bool) service.Outcome {
+func (s *depsSpy) QuotaCheck(_ context.Context, provider string, reconcile, reloadSessions bool) service.Outcome {
 	s.Mutations++
 	s.QuotaCheckProvider = provider
 	s.QuotaCheckReconcile = reconcile
+	s.QuotaCheckReloadSessions = reloadSessions
 	if s.QuotaCheckSet {
 		return s.QuotaCheckOutcome
 	}
@@ -512,8 +515,8 @@ func TestStatusJSONGatedAndConditionFields(t *testing.T) {
 		LastChecked:    checked,
 		Providers: []service.MergedStatusProvider{{
 			Provider: "codex", Status: service.StatusGated,
-			Reason:     "signal-gated (-0.90 <= +0.00); peak, signal -0.90",
-			Condition:  "key blocked", CheckedAt: checked, Availability: "unavailable",
+			Reason:    "signal-gated (-0.90 <= +0.00); peak, signal -0.90",
+			Condition: "key blocked", CheckedAt: checked, Availability: "unavailable",
 		}},
 	}
 	var out bytes.Buffer
@@ -1096,4 +1099,170 @@ func TestNoProcessControl(t *testing.T) {
 			t.Errorf("forbidden process control in %s", relPath)
 		}
 	})
+}
+
+// --- post-commit session reload surfacing (LAP-414) -------------------------
+
+func reloadSummaryForTest(failing bool) *reload.ReloadSummary {
+	summary := reload.ReloadSummary{
+		FlexPrep:   reload.FlexRan,
+		Discovery:  reload.DiscoveryOK,
+		Discovered: 1,
+		Sessions: []reload.SessionResult{{
+			SessionID: "sess-1",
+			Status:    reload.SessionAccepted,
+		}},
+	}
+	if failing {
+		summary.Sessions[0] = reload.SessionResult{
+			SessionID: "sess-1",
+			Status:    reload.SessionFailed,
+			Reason:    reload.ReasonHTTP401,
+		}
+	}
+	return &summary
+}
+
+func TestCheckReloadSessionsFlagRules(t *testing.T) {
+	t.Run("without --reconcile is rejected", func(t *testing.T) {
+		spy := newDepsSpy()
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		code := Run(context.Background(), []string{"check", "--reload-sessions"}, strings.NewReader(""), &stdout, &stderr, spy.Dependencies())
+		if code != ExitRejected {
+			t.Fatalf("exit=%d want %d", code, ExitRejected)
+		}
+		if spy.Mutations != 0 {
+			t.Fatalf("mutator invoked for a rejected flag combination")
+		}
+		if !strings.Contains(stderr.String(), "--reload-sessions requires --reconcile") {
+			t.Fatalf("stderr missing the rule message: %q", stderr.String())
+		}
+	})
+
+	t.Run("with --reconcile is carried through", func(t *testing.T) {
+		spy := newDepsSpy()
+		code := Run(context.Background(), []string{"check", "--reconcile", "--reload-sessions"}, strings.NewReader(""), io.Discard, io.Discard, spy.Dependencies())
+		if code != ExitOK {
+			t.Fatalf("exit=%d want %d", code, ExitOK)
+		}
+		if !spy.QuotaCheckReconcile || !spy.QuotaCheckReloadSessions {
+			t.Fatalf("QuotaCheck received reconcile=%v reloadSessions=%v", spy.QuotaCheckReconcile, spy.QuotaCheckReloadSessions)
+		}
+	})
+
+	t.Run("quiet rejection prints nothing", func(t *testing.T) {
+		spy := newDepsSpy()
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		code := Run(context.Background(), []string{"check", "--quiet", "--reload-sessions"}, strings.NewReader(""), &stdout, &stderr, spy.Dependencies())
+		if code != ExitRejected || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+	})
+}
+
+func TestCheckReloadReportText(t *testing.T) {
+	spy := newDepsSpy()
+	spy.QuotaCheckSet = true
+	spy.QuotaCheckOutcome = service.Outcome{Accepted: true, Revision: 4, Reload: reloadSummaryForTest(false)}
+	var stdout bytes.Buffer
+	code := Run(context.Background(), []string{"check", "--reconcile", "--reload-sessions"}, strings.NewReader(""), &stdout, io.Discard, spy.Dependencies())
+	if code != ExitOK {
+		t.Fatalf("exit=%d want %d", code, ExitOK)
+	}
+	text := stdout.String()
+	for _, want := range []string{"session reload: flex-prep=ran, discovery=ok", "session sess-1: accepted"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("output missing %q: %q", want, text)
+		}
+	}
+}
+
+func TestCheckReloadFailureExitsPending(t *testing.T) {
+	spy := newDepsSpy()
+	spy.QuotaCheckSet = true
+	spy.QuotaCheckOutcome = service.Outcome{Accepted: true, Revision: 4, Problem: true, Reload: reloadSummaryForTest(true)}
+	var stdout bytes.Buffer
+	code := Run(context.Background(), []string{"check", "--reconcile", "--reload-sessions"}, strings.NewReader(""), &stdout, io.Discard, spy.Dependencies())
+	if code != ExitPending {
+		t.Fatalf("exit=%d want %d", code, ExitPending)
+	}
+	if !strings.Contains(stdout.String(), "session sess-1: failed: http_401") {
+		t.Fatalf("output missing the fixed failure reason: %q", stdout.String())
+	}
+}
+
+func TestCheckReloadQuietSuppressesReport(t *testing.T) {
+	spy := newDepsSpy()
+	spy.QuotaCheckSet = true
+	spy.QuotaCheckOutcome = service.Outcome{Accepted: true, Revision: 4, Problem: true, Reload: reloadSummaryForTest(true)}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := Run(context.Background(), []string{"check", "--reconcile", "--reload-sessions", "--quiet"}, strings.NewReader(""), &stdout, &stderr, spy.Dependencies())
+	if code != ExitPending {
+		t.Fatalf("exit=%d want %d", code, ExitPending)
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("quiet must suppress output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestCheckReloadJSONEnvelope(t *testing.T) {
+	spy := newDepsSpy()
+	spy.QuotaCheckSet = true
+	spy.QuotaCheckOutcome = service.Outcome{Accepted: true, Revision: 4, Reload: reloadSummaryForTest(false)}
+	var stdout bytes.Buffer
+	code := Run(context.Background(), []string{"check", "--reconcile", "--reload-sessions", "--json"}, strings.NewReader(""), &stdout, io.Discard, spy.Dependencies())
+	if code != ExitOK {
+		t.Fatalf("exit=%d want %d", code, ExitOK)
+	}
+	// Exactly one JSON object per invocation.
+	var envelope map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
+		t.Fatalf("envelope is not a single JSON object: %v (%q)", err, stdout.String())
+	}
+	reloadSection, ok := envelope["reload"].(map[string]any)
+	if !ok {
+		t.Fatalf("envelope missing reload section: %q", stdout.String())
+	}
+	if reloadSection["flex_prep"] != "ran" || reloadSection["discovery"] != "ok" {
+		t.Fatalf("reload section = %+v", reloadSection)
+	}
+	sessions, ok := reloadSection["sessions"].([]any)
+	if !ok || len(sessions) != 1 {
+		t.Fatalf("reload sessions = %+v", reloadSection["sessions"])
+	}
+}
+
+func TestCheckReloadJSONOmitsAbsentSection(t *testing.T) {
+	spy := newDepsSpy()
+	spy.QuotaCheckSet = true
+	spy.QuotaCheckOutcome = service.Outcome{Accepted: true, Revision: 4}
+	var stdout bytes.Buffer
+	Run(context.Background(), []string{"check", "--json"}, strings.NewReader(""), &stdout, io.Discard, spy.Dependencies())
+	if strings.Contains(stdout.String(), `"reload"`) {
+		t.Fatalf("envelope must omit the reload section when no reload ran: %q", stdout.String())
+	}
+}
+
+func TestRoutingToggleSurfacesReloadReport(t *testing.T) {
+	spy := &outcomeSpy{outcome: service.Outcome{
+		Accepted: true,
+		Revision: 4,
+		Problem:  true,
+		Reload:   reloadSummaryForTest(true),
+	}}
+	var stdout bytes.Buffer
+	code := Run(context.Background(), []string{"routing", "disable", "gp"}, strings.NewReader(""), &stdout, io.Discard, Dependencies{Mutator: spy})
+	if code != ExitPending {
+		t.Fatalf("exit=%d want %d", code, ExitPending)
+	}
+	text := stdout.String()
+	if !strings.Contains(text, "routing disabled") {
+		t.Fatalf("committed edit must still be reported: %q", text)
+	}
+	if !strings.Contains(text, "session reload:") || !strings.Contains(text, "failed: http_401") {
+		t.Fatalf("output missing the reload report: %q", text)
+	}
 }

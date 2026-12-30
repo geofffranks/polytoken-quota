@@ -398,18 +398,26 @@ func runStatus(ctx context.Context, args []string, deps Dependencies, stdout, st
 
 // --- check (promoted from quota check) ---
 
-// runCheck handles check [--provider <id>] [--reconcile] [--json] [--quiet].
+// runCheck handles check [--provider <id>] [--reconcile] [--reload-sessions]
+// [--json] [--quiet].
 func runCheck(ctx context.Context, args []string, deps Dependencies, stdout, stderr io.Writer) int {
 	if hasHelpFlag(args) {
 		writeCommandHelp(stdout, "check")
 		return ExitOK
 	}
-	provider, jsonOut, reconcile, quiet, ok := parseCheckFlags(args)
+	provider, jsonOut, reconcile, reloadSessions, quiet, ok := parseCheckFlags(args)
 	if !ok {
 		if quiet {
 			return ExitRejected
 		}
 		emitMutationError(stdout, stderr, "check: invalid arguments", jsonOut)
+		return ExitRejected
+	}
+	if reloadSessions && !reconcile {
+		if quiet {
+			return ExitRejected
+		}
+		emitMutationError(stdout, stderr, "check: --reload-sessions requires --reconcile", jsonOut)
 		return ExitRejected
 	}
 	if deps.Mutator == nil {
@@ -419,7 +427,7 @@ func runCheck(ctx context.Context, args []string, deps Dependencies, stdout, std
 		emitMutationError(stdout, stderr, "check: mutator unavailable", jsonOut)
 		return ExitRejected
 	}
-	out := deps.Mutator.QuotaCheck(ctx, provider, reconcile, false)
+	out := deps.Mutator.QuotaCheck(ctx, provider, reconcile, reloadSessions)
 	code := MutationExitCode(out)
 	if quiet {
 		return code
@@ -438,21 +446,21 @@ func runCheck(ctx context.Context, args []string, deps Dependencies, stdout, std
 }
 
 // parseCheckFlags parses check arguments. On a parse error ok is false, but the
-// jsonOut/reconcile/quiet flags seen so far are preserved so the caller can still
+// jsonOut/reconcile/reloadSessions/quiet flags seen so far are preserved so the caller can still
 // decide whether to emit a JSON error envelope (AC.9: every --json invocation
 // writes exactly one JSON object, including rejected outcomes).
-func parseCheckFlags(args []string) (provider string, jsonOut, reconcile, quiet, ok bool) {
+func parseCheckFlags(args []string) (provider string, jsonOut, reconcile, reloadSessions, quiet, ok bool) {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--provider":
 			if i+1 >= len(args) {
-				return provider, jsonOut, reconcile, quiet, false
+				return provider, jsonOut, reconcile, reloadSessions, quiet, false
 			}
 			if strings.HasPrefix(args[i+1], "--") {
-				return provider, jsonOut, reconcile, quiet, false
+				return provider, jsonOut, reconcile, reloadSessions, quiet, false
 			}
 			if strings.TrimSpace(args[i+1]) == "" {
-				return provider, jsonOut, reconcile, quiet, false
+				return provider, jsonOut, reconcile, reloadSessions, quiet, false
 			}
 			provider = args[i+1]
 			i++
@@ -460,13 +468,15 @@ func parseCheckFlags(args []string) (provider string, jsonOut, reconcile, quiet,
 			jsonOut = true
 		case "--reconcile":
 			reconcile = true
+		case "--reload-sessions":
+			reloadSessions = true
 		case "--quiet":
 			quiet = true
 		default:
-			return provider, jsonOut, reconcile, quiet, false
+			return provider, jsonOut, reconcile, reloadSessions, quiet, false
 		}
 	}
-	return provider, jsonOut, reconcile, quiet, true
+	return provider, jsonOut, reconcile, reloadSessions, quiet, true
 }
 
 func emitMutationError(stdout, stderr io.Writer, msg string, jsonOut bool) {

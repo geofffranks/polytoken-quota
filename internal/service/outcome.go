@@ -64,9 +64,11 @@ type Outcome struct {
 	Targets           []TargetOutcome
 	Error             error
 	// Problem is true when an accepted observation transition left a pending
-	// provider problem (a failed poll attempt) even when no target is pending.
-	// The CLI maps it to exit code 2 alongside PendingCount. It is set only by
-	// QuotaCheck; other mutators never set it, so their exit codes are unchanged.
+	// provider problem (a failed poll attempt) even when no target is pending,
+	// or a post-commit session reload surfaced failures. The CLI maps it to
+	// exit code 2 alongside PendingCount. It is set only by QuotaCheck and by
+	// the post-commit reload trigger (which manual provider toggles also run);
+	// no other mutator sets it, so their exit codes are unchanged.
 	Problem bool
 	// Reload carries the best-effort session reload summary when a committing
 	// transaction ran the post-commit reload (check --reconcile

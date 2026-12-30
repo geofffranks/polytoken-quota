@@ -65,11 +65,12 @@ var helpDocs = map[string]helpDoc{
 	},
 	"check": {
 		short: "Check provider quota availability",
-		long:  "Check current provider quota availability.",
-		usage: []string{"polytoken-quota check [--provider <id>] [--reconcile] [--json] [--quiet]"},
+		long:  "Check current provider quota availability. With --reconcile --reload-sessions, a pass that commits a real provider enabled change also asks every live local session's daemon to reload (best effort; see README).",
+		usage: []string{"polytoken-quota check [--provider <id>] [--reconcile] [--reload-sessions] [--json] [--quiet]"},
 		flags: []flagDoc{
 			{"--provider <id>", "Check a specific provider by mapping ID"},
 			{"--reconcile", "Attempt reconciliation after checking"},
+			{"--reload-sessions", "Ask every live local session's daemon to reload after a committed provider enabled change (requires --reconcile; best effort)"},
 			{"--json", "Output JSON"},
 			{"--quiet", "Suppress output (exit code only)"},
 		},

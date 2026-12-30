@@ -77,12 +77,17 @@ func runRoutingMutate(ctx context.Context, args []string, deps Dependencies, ena
 		fmt.Fprintln(stderr, validate.DefaultSanitize([]byte(out.Error.Error())))
 	}
 	code := MutationExitCode(out)
-	if code == ExitOK {
+	if out.Accepted {
+		// The toggle itself committed; a reload failure exits 2 but never
+		// un-reports the committed edit.
 		if enabled {
 			fmt.Fprintln(stdout, "routing enabled")
 		} else {
 			fmt.Fprintln(stdout, "routing disabled")
 		}
+	}
+	if out.Reload != nil {
+		writeReloadReport(stdout, *out.Reload)
 	}
 	return code
 }
