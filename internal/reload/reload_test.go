@@ -3,6 +3,7 @@ package reload
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,12 @@ func (h *harness) writeCredential(t *testing.T, name, token string) string {
 // records.
 func discoveryDoc(t *testing.T, records ...map[string]any) []byte {
 	t.Helper()
+	// json.Marshal of a nil slice produces the literal null, which is a
+	// discovery failure, not a zero-session pass: the empty case marshals an
+	// explicit empty array.
+	if records == nil {
+		records = []map[string]any{}
+	}
 	out, err := json.Marshal(records)
 	if err != nil {
 		t.Fatalf("marshal discovery doc: %v", err)
@@ -188,6 +195,23 @@ func TestDiscoveryUnparseableDocumentIsFailure(t *testing.T) {
 	summary := h.exec.ReloadAfterEnabledChange(context.Background())
 	if summary.Discovery != DiscoveryCommandFailed || summary.DiscoveryReason != ReasonDiscoveryCommandFailed {
 		t.Fatalf("discovery = %s/%q, want command-failed", summary.Discovery, summary.DiscoveryReason)
+	}
+}
+
+func TestDiscoveryNullDocumentIsFailure(t *testing.T) {
+	h := newHarness(t)
+	// A JSON null document decodes without error into a nil slice; it is a
+	// faulty-binary discovery failure, never a silent zero-session pass.
+	h.runner.out = []byte("null")
+	summary := h.exec.ReloadAfterEnabledChange(context.Background())
+	if summary.Discovery != DiscoveryCommandFailed || summary.DiscoveryReason != ReasonDiscoveryCommandFailed {
+		t.Fatalf("discovery = %s/%q, want command-failed", summary.Discovery, summary.DiscoveryReason)
+	}
+	if len(summary.Sessions) != 0 {
+		t.Fatalf("zero reloads expected on a null discovery document: %+v", summary.Sessions)
+	}
+	if !summary.HasFailures() {
+		t.Fatal("null discovery must surface")
 	}
 }
 
@@ -402,5 +426,101 @@ func TestDiscoveryArgsUseBinaryAndFormat(t *testing.T) {
 	want := []string{"sessions", "--format", "json", "--sessions-dir", "/fixture/registry"}
 	if strings.Join(inv.args, " ") != strings.Join(want, " ") {
 		t.Fatalf("discovery args = %v, want %v", inv.args, want)
+	}
+}
+
+// --- production runner pipe-wait bounds -------------------------------------
+
+// writeHolderScript writes a POSIX shell script that starts a background
+// child inheriting the script's stdout/stderr. The child outlives the direct
+// command, holding the inherited pipes open past any deadline that does not
+// bound the wait.
+func writeHolderScript(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "holder.sh")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestExecRunnerBoundedPipeWait drives the REAL production runner with a
+// controlled descendant retaining the pipes: the wait must be finite, never
+// the indefinite EOF wait of a zero WaitDelay.
+func TestExecRunnerBoundedPipeWait(t *testing.T) {
+	t.Run("context deadline with descendant holding pipes", func(t *testing.T) {
+		script := writeHolderScript(t, "sleep 4 &\nsleep 4")
+		runner := execRunner{waitDelay: 250 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := runner.Run(ctx, script)
+		elapsed := time.Since(start)
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the context deadline error", err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("runner waited %v for descendant-held pipes; the WaitDelay bound must hold", elapsed)
+		}
+	})
+
+	t.Run("clean exit with descendant holding pipes", func(t *testing.T) {
+		// The direct command exits immediately; only the descendant keeps the
+		// pipe open. The runner must still return within the bound.
+		script := writeHolderScript(t, "sleep 4 &\nexit 0")
+		runner := execRunner{waitDelay: 250 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, _ = runner.Run(ctx, script)
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("runner waited %v for a descendant-held pipe; WaitDelay must bound it", elapsed)
+		}
+	})
+
+	t.Run("discard seam avoids pipes entirely", func(t *testing.T) {
+		script := writeHolderScript(t, "sleep 4 &\nsleep 4")
+		runner := execRunner{waitDelay: 250 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := runner.RunDiscard(ctx, script)
+		elapsed := time.Since(start)
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the context deadline error", err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("discard runner waited %v; the bound must hold", elapsed)
+		}
+	})
+}
+
+// discardRecordingRunner implements both runner seams and records which one
+// the executor used for flex prep.
+type discardRecordingRunner struct {
+	fakeRunner
+	discardUsed bool
+}
+
+func (r *discardRecordingRunner) RunDiscard(ctx context.Context, name string, args ...string) error {
+	r.discardUsed = true
+	_, err := r.fakeRunner.Run(ctx, name, args...)
+	return err
+}
+
+func TestFlexPrepPrefersDiscardSeam(t *testing.T) {
+	h := newHarness(t)
+	inner := &discardRecordingRunner{fakeRunner: fakeRunner{out: discoveryDoc(t)}}
+	h.exec.Run = inner
+	h.exec.LookPath = func(string) (string, error) { return "/fake/bin/prepare-flex-config", nil }
+	summary := h.exec.ReloadAfterEnabledChange(context.Background())
+	if summary.FlexPrep != FlexRan {
+		t.Fatalf("flex prep = %s, want ran", summary.FlexPrep)
+	}
+	if !inner.discardUsed {
+		t.Fatal("flex prep must use the discard seam when the runner provides it")
+	}
+	if got := inner.count("/fake/bin/prepare-flex-config"); got != 1 {
+		t.Fatalf("flex tool invocations = %d, want 1", got)
 	}
 }

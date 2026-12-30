@@ -148,13 +148,43 @@ type CommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
+// discardRunner is the optional production seam for a command whose output
+// the executor never reads (flex prep). Connecting stdout/stderr to
+// /dev/null avoids inherited pipes entirely, so a descendant cannot keep a
+// cancelled run waiting for EOF.
+type discardRunner interface {
+	RunDiscard(ctx context.Context, name string, args ...string) error
+}
+
+// defaultPipeWaitDelay bounds how long the production runner waits for the
+// command's I/O pipes to close after the process exits or the context is
+// canceled. CommandContext kills only the direct process; a descendant that
+// inherits a pipe would otherwise keep the wait alive indefinitely.
+const defaultPipeWaitDelay = 5 * time.Second
+
 // execRunner is the production CommandRunner: a plain subprocess with the
 // inherited environment. A context-deadline kill is reported as the context
-// error so callers can classify timeouts.
-type execRunner struct{}
+// error so callers can classify timeouts. waitDelay overrides the production
+// pipe-wait bound for tests; zero selects the default.
+type execRunner struct {
+	waitDelay time.Duration
+}
 
-func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+var (
+	_ CommandRunner = execRunner{}
+	_ discardRunner = execRunner{}
+)
+
+func (r execRunner) pipeWaitDelay() time.Duration {
+	if r.waitDelay > 0 {
+		return r.waitDelay
+	}
+	return defaultPipeWaitDelay
+}
+
+func (r execRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = r.pipeWaitDelay()
 	out, err := cmd.Output()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -163,6 +193,20 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 		return nil, errors.New("reload: command failed")
 	}
 	return out, nil
+}
+
+// RunDiscard runs a command whose stdout/stderr the caller never reads: both
+// connect to /dev/null, so no pipes exist for a descendant to hold open.
+func (r execRunner) RunDiscard(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = r.pipeWaitDelay()
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errors.New("reload: command failed")
+	}
+	return nil
 }
 
 // Executor is the production SessionReloader. Binary is the Polytoken
@@ -233,7 +277,15 @@ func (e Executor) flexPrep(ctx context.Context) (FlexPrepStatus, string) {
 	if runner == nil {
 		runner = execRunner{}
 	}
-	if _, err := runner.Run(runCtx, path); err != nil {
+	// Flex output is never read: prefer the discard seam so a flex descendant
+	// cannot hold an inherited pipe open past the bounded deadline.
+	var runErr error
+	if discard, ok := runner.(discardRunner); ok {
+		runErr = discard.RunDiscard(runCtx, path)
+	} else {
+		_, runErr = runner.Run(runCtx, path)
+	}
+	if runErr != nil {
 		return FlexFailed, ReasonFlexPrepFailed
 	}
 	return FlexRan, ""
@@ -273,6 +325,12 @@ func (e Executor) discover(ctx context.Context) ([]json.RawMessage, DiscoverySta
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, DiscoveryTimedOut, ReasonDiscoveryTimedOut
 		}
+		return nil, DiscoveryCommandFailed, ReasonDiscoveryCommandFailed
+	}
+	// A JSON null document decodes into a nil slice exactly like an empty
+	// array would, so the literal is checked directly: null is a
+	// faulty-binary discovery failure, never a silent skip of every session.
+	if string(bytes.TrimSpace(out)) == "null" {
 		return nil, DiscoveryCommandFailed, ReasonDiscoveryCommandFailed
 	}
 	var records []json.RawMessage
