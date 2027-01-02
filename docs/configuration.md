@@ -360,9 +360,10 @@ installed `prepare-flex-config` (when present; derived config, never a
 reconciler write target) is run once, live sessions are discovered via
 `polytoken sessions --format json`, and each discovered session's own daemon
 receives one authenticated `POST /reload` with that session's own credential.
-`200` is accepted — including `queued: true`; `409`/`422`/`401`/redirect/
-transport failures are surfaced per session with fixed reason codes, and one
-session's failure never skips the others.
+`200` is accepted — including `queued: true`. A `409` saying a reload is already
+queued is reported as `queued`, not as a failure. Other `409`s and `422`/`401`/
+redirect/transport failures are surfaced per session with fixed reason codes,
+and one session's failure never skips the others.
 
 The reload is best effort: no convergence guarantee, no per-session tracking,
 no durable retry queue. Failures surface in the output, the `--json` `reload`

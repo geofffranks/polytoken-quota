@@ -690,11 +690,12 @@ When a pass commits a real enabled change, this single-pass sequence runs
    `Authorization: Bearer` credential (5s client timeout; redirects are never
    followed — a `3xx` is that session's failure). `200` is accepted, including
    `queued: true`, which counts as accepted (accepted for execution after the
-   current turn). `409` (turn in flight / reload already queued / reload
-   blocked by queued input), `422` (configured dynamic default model
-   unavailable), `401` (bad credential), and transport failures are surfaced
-   per session with fixed reason codes. One session's failure never skips the
-   others; there are no retries.
+   current turn). A `409` saying a reload is already queued is also reported
+   as `queued`, because that session will reload anyway. Other `409`s (turn in
+   flight / reload blocked by queued input), `422` (configured dynamic default
+   model unavailable), `401` (bad credential), and transport failures are
+   surfaced per session with fixed reason codes. One session's failure never
+   skips the others; there are no retries.
 
 **Surfacing.** The reload report renders after the mutation output: flex-prep
 status, discovery status, then one line per session (`accepted` / `queued` /

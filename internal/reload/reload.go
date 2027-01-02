@@ -70,8 +70,9 @@ type SessionStatus string
 const (
 	// SessionAccepted records a 200 applied synchronously.
 	SessionAccepted SessionStatus = "accepted"
-	// SessionQueued records a 200 accepted for execution after the current
-	// turn (queued: true). Queued counts as accepted.
+	// SessionQueued records a reload that will run later: a 200 with
+	// queued: true, or a 409 saying a reload is already queued. Queued counts
+	// as accepted.
 	SessionQueued SessionStatus = "queued"
 	// SessionFailed records a surfaced failure with a fixed reason code.
 	SessionFailed SessionStatus = "failed"
@@ -89,7 +90,6 @@ const (
 	ReasonHTTP401                         = "http_401"
 	ReasonHTTP409                         = "http_409"
 	ReasonHTTP409TurnInFlight             = "http_409_turn_in_flight"
-	ReasonHTTP409ReloadAlreadyQueued      = "http_409_reload_already_queued"
 	ReasonHTTP409ReloadBlockedQueuedInput = "http_409_reload_blocked_queued_input"
 	ReasonHTTP422                         = "http_422"
 	ReasonHTTPTransportFailed             = "http_transport_failed"
@@ -413,7 +413,12 @@ func classifyReloadResponse(sessionID string, resp *http.Response) SessionResult
 	case resp.StatusCode == http.StatusUnauthorized:
 		return failed(ReasonHTTP401)
 	case resp.StatusCode == http.StatusConflict:
-		return failed(conflictReason(resp.Body))
+		reason := conflictReason(resp.Body)
+		if reason == conflictReloadAlreadyQueued {
+			// The session will reload on its own, so nothing is wrong.
+			return SessionResult{SessionID: sessionID, Status: SessionQueued}
+		}
+		return failed(reason)
 	case resp.StatusCode == http.StatusUnprocessableEntity:
 		return failed(ReasonHTTP422)
 	default:
@@ -439,9 +444,13 @@ func queuedReload(body io.Reader) bool {
 	return doc.Queued
 }
 
-// conflictReason maps a 409 body to its fixed reason code. The three known
-// conflict codes are matched on the body's reason/code/error string fields;
-// anything else is the generic http_409.
+// conflictReloadAlreadyQueued is the daemon's 409 code for a session that
+// already has a reload waiting to run.
+const conflictReloadAlreadyQueued = "reload_already_queued"
+
+// conflictReason maps a 409 body to its fixed code. The three known conflict
+// codes are matched on the body's reason/code/error string fields; anything
+// else is the generic http_409.
 func conflictReason(body io.Reader) string {
 	data, err := io.ReadAll(io.LimitReader(body, bodyBound))
 	if err != nil {
@@ -459,8 +468,8 @@ func conflictReason(body io.Reader) string {
 		switch value {
 		case "turn_in_flight":
 			return ReasonHTTP409TurnInFlight
-		case "reload_already_queued":
-			return ReasonHTTP409ReloadAlreadyQueued
+		case conflictReloadAlreadyQueued:
+			return conflictReloadAlreadyQueued
 		case "reload_blocked_queued_input":
 			return ReasonHTTP409ReloadBlockedQueuedInput
 		}

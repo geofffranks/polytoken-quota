@@ -268,7 +268,7 @@ func TestReloadStatusClassification(t *testing.T) {
 		{"200 unparseable body", http.StatusOK, `{bad`, SessionAccepted, ""},
 		{"401", http.StatusUnauthorized, `secret-body`, SessionFailed, ReasonHTTP401},
 		{"409 turn in flight", http.StatusConflict, `{"reason":"turn_in_flight"}`, SessionFailed, ReasonHTTP409TurnInFlight},
-		{"409 reload already queued", http.StatusConflict, `{"code":"reload_already_queued"}`, SessionFailed, ReasonHTTP409ReloadAlreadyQueued},
+		{"409 reload already queued", http.StatusConflict, `{"code":"reload_already_queued"}`, SessionQueued, ""},
 		{"409 reload blocked queued input", http.StatusConflict, `{"error":"reload_blocked_queued_input"}`, SessionFailed, ReasonHTTP409ReloadBlockedQueuedInput},
 		{"409 unknown", http.StatusConflict, `{"reason":"something_else"}`, SessionFailed, ReasonHTTP409},
 		{"409 unparseable", http.StatusConflict, `secret-body`, SessionFailed, ReasonHTTP409},
